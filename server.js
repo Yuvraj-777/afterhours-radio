@@ -17,6 +17,7 @@ const MIN_COMMUNITY_LISTENERS = 1;
 const COMMUNITY_VOTE_TTL_MS = 5 * 60 * 1000;
 const ADMIN_PASSWORD = process.env.RADIO_ADMIN_PASSWORD || '';
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const CLIENT_IP_HEADER = String(process.env.CLIENT_IP_HEADER || 'x-forwarded-for').toLowerCase();
 const OK_EXT = new Set(['.mp3', '.m4a', '.aac', '.wav', '.flac', '.ogg', '.opus', '.aiff', '.wma']);
 fs.mkdirSync(MUSIC_DIR, { recursive: true });
 fs.mkdirSync(PENDING_DIR, { recursive: true });
@@ -117,7 +118,10 @@ function broadcast(chunk) {
 }
 function wakeStation() { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } if (idleResolve) { const resolve = idleResolve; idleResolve = null; resolve(); } }
 function clientAddress(req) {
-  if (TRUST_PROXY && typeof req.headers['x-forwarded-for'] === 'string') return req.headers['x-forwarded-for'].split(',')[0].trim();
+  if (TRUST_PROXY && typeof req.headers[CLIENT_IP_HEADER] === 'string') {
+    const forwardedAddress = req.headers[CLIENT_IP_HEADER].split(',')[0].trim();
+    if (forwardedAddress) return forwardedAddress;
+  }
   return req.socket.remoteAddress || 'unknown';
 }
 function clientKey(req) { return createHash('sha256').update(clientAddress(req)).digest('hex'); }

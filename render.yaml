@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: afterhours-radio
+    runtime: docker
+    plan: 0.5c-512mb
+    region: singapore
+    branch: render
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    disk:
+      name: radio-data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: RADIO_ADMIN_PASSWORD
+        sync: false
+      - key: MAX_REQUEST_UPLOAD_BYTES
+        value: "262144000"
+      - key: MAX_REQUESTS_PER_HOUR
+        value: "20"
+      - key: TRUST_PROXY
+        value: "1"
+      - key: CLIENT_IP_HEADER
+        value: cf-connecting-ip
