@@ -1,0 +1,15 @@
+services:
+  afterhours:
+    build: .
+    ports:
+      - "${RADIO_BIND_ADDRESS:-127.0.0.1}:8080:8080"
+    volumes:
+      - radio-data:/data
+    environment:
+      RADIO_ADMIN_PASSWORD: ${RADIO_ADMIN_PASSWORD:-}
+      MAX_REQUEST_UPLOAD_BYTES: ${MAX_REQUEST_UPLOAD_BYTES:-262144000}
+      MAX_REQUESTS_PER_HOUR: ${MAX_REQUESTS_PER_HOUR:-20}
+      TRUST_PROXY: ${TRUST_PROXY:-0}
+    restart: unless-stopped
+volumes:
+  radio-data:

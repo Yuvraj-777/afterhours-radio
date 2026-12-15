@@ -1,0 +1,374 @@
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { randomUUID, timingSafeEqual, createHash } = require('node:crypto');
+
+const PORT = Number(process.env.PORT || 8080);
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const MUSIC_DIR = path.join(DATA_DIR, 'music');
+const PENDING_DIR = path.join(DATA_DIR, 'pending');
+const CATALOG = path.join(DATA_DIR, 'catalog.json');
+const PENDING_CATALOG = path.join(DATA_DIR, 'pending.json');
+const AUTH_LOCKS = path.join(DATA_DIR, 'admin-locks.json');
+const MAX_REQUEST_UPLOAD = Number(process.env.MAX_REQUEST_UPLOAD_BYTES || 250 * 1024 * 1024);
+const MAX_REQUESTS_PER_HOUR = Number(process.env.MAX_REQUESTS_PER_HOUR || 20);
+const MIN_COMMUNITY_LISTENERS = 1;
+const COMMUNITY_VOTE_TTL_MS = 5 * 60 * 1000;
+const ADMIN_PASSWORD = process.env.RADIO_ADMIN_PASSWORD || '';
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+const OK_EXT = new Set(['.mp3', '.m4a', '.aac', '.wav', '.flac', '.ogg', '.opus', '.aiff', '.wma']);
+fs.mkdirSync(MUSIC_DIR, { recursive: true });
+fs.mkdirSync(PENDING_DIR, { recursive: true });
+
+function loadCatalog() {
+  try {
+    const list = JSON.parse(fs.readFileSync(CATALOG, 'utf8'));
+    if (!Array.isArray(list)) return [];
+    const valid = list.filter(t => t && t.id && t.file && fs.existsSync(path.join(MUSIC_DIR, t.file)));
+    let migrated = false;
+    const normalized = valid.map(t => { if (t.uploaderName) return t; migrated = true; return { ...t, uploaderName:'ogyuvraj' }; });
+    if (migrated) fs.writeFileSync(CATALOG, JSON.stringify(normalized, null, 2));
+    return normalized;
+  } catch { return []; }
+}
+function loadPending() {
+  try { const list = JSON.parse(fs.readFileSync(PENDING_CATALOG, 'utf8')); return Array.isArray(list) ? list.filter(t => t && /^[\w-]+$/.test(t.id) && t.file && fs.existsSync(path.join(PENDING_DIR, t.file))) : []; }
+  catch { return []; }
+}
+function loadAuthAttempts() {
+  try { const saved = JSON.parse(fs.readFileSync(AUTH_LOCKS, 'utf8')); return new Map(Object.entries(saved).filter(([ip, v]) => ip && v && (Number(v.windowEnd) > Date.now() || Number(v.lockedUntil) > Date.now()))); }
+  catch { return new Map(); }
+}
+let tracks = loadCatalog();
+let pending = loadPending();
+let queue = [];
+let manualQueue = new Set();
+let current = null;
+let forcedNextId = null;
+let child = null;
+let listeners = new Set();
+let idleTimer = null;
+let idleResolve = null;
+let lastPlayedId = null;
+let skipRequested = false;
+let stationStopped = false;
+let stoppedResolve = null;
+let pauseRequested = false;
+let pausedSeconds = 0;
+let childStartedAt = 0;
+const unplayableTracks = new Set();
+const playedCycle = new Set();
+const authAttempts = loadAuthAttempts();
+const uploadAttempts = new Map();
+const previewTokens = new Map();
+const communityProposals = [];
+
+function saveCatalog() { fs.writeFileSync(CATALOG, JSON.stringify(tracks, null, 2)); }
+function savePending() { fs.writeFileSync(PENDING_CATALOG, JSON.stringify(pending, null, 2)); }
+function saveAuthAttempts() { fs.writeFileSync(AUTH_LOCKS, JSON.stringify(Object.fromEntries(authAttempts), null, 2)); }
+function publicTrack(t) { return { id: t.id, title: t.title, addedAt: t.addedAt, ...(t.uploaderName ? { uploaderName: t.uploaderName } : {}) }; }
+function state(req) { if (!queue.length && tracks.length > 1) refillQueue(); expireCommunityProposals(); activateWaitingProposals(); const key = req ? clientKey(req) : null; const activeIPs = activeListenerKeys(); return { current: current ? publicTrack(current) : null, queue: queue.map(id => tracks.find(t => t.id === id)).filter(Boolean).map(t => ({ ...publicTrack(t), manual: manualQueue.has(t.id) })), library: tracks.map(publicTrack), pending: pending.map(publicTrack).sort((a,b) => b.addedAt.localeCompare(a.addedAt)), communityVotes: communityProposals.slice(-20).reverse().map(p => ({ id:p.id, type:p.type, trackTitle:p.type === 'next' ? tracks.find(t => t.id === p.trackId)?.title || 'Song' : null, yes:Object.values(p.votes).filter(Boolean).length, no:Object.values(p.votes).filter(v => !v).length, electorate:p.electorate.length, needed:Math.floor(p.electorate.length / 2) + 1, myVote:key && Object.hasOwn(p.votes,key) ? p.votes[key] : null, canVote:p.status === 'open' && !!key && p.electorate.includes(key) && activeIPs.has(key) && !Object.hasOwn(p.votes,key), status:p.status, expiresAt:p.expiresAt })), listeners: activeIPs.size, minCommunityListeners:MIN_COMMUNITY_LISTENERS, stopped: stationStopped, streamUrl: '/stream.mp3' }; }
+function sendState(res, req) { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' }); res.end(JSON.stringify(state(req))); }
+function mimeType(file) { return ({ '.html':'text/html; charset=utf-8', '.css':'text/css; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.svg':'image/svg+xml' })[path.extname(file)] || 'application/octet-stream'; }
+function audioMimeType(file) { return ({ '.mp3':'audio/mpeg', '.m4a':'audio/mp4', '.aac':'audio/aac', '.wav':'audio/wav', '.flac':'audio/flac', '.ogg':'audio/ogg', '.opus':'audio/ogg', '.aiff':'audio/aiff', '.wma':'audio/x-ms-wma' })[path.extname(file).toLowerCase()] || 'application/octet-stream'; }
+function safeTitle(s) { return path.basename(s || 'Untitled').replace(/\.[^.]+$/, '').replace(/[<>"'&]/g, '').replace(/[\s_-]+/g, ' ').trim().slice(0, 120) || 'Untitled'; }
+
+function enqueue(id, index = queue.length) {
+  if (!tracks.some(t => t.id === id) || id === current?.id) return false;
+  queue = queue.filter(existing => existing !== id);
+  queue.splice(Math.max(0, Math.min(index, queue.length)), 0, id);
+  manualQueue.add(id);
+  return true;
+}
+function shuffleIds(ids) { for (let i = ids.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [ids[i], ids[j]] = [ids[j], ids[i]]; } return ids; }
+function refillQueue() {
+  if (queue.length) return;
+  let ids = tracks.filter(t => t.id !== current?.id && !unplayableTracks.has(t.id) && !playedCycle.has(t.id)).map(t => t.id);
+  if (!ids.length) {
+    playedCycle.clear();
+    ids = tracks.filter(t => t.id !== current?.id && !unplayableTracks.has(t.id)).map(t => t.id);
+    if (ids.length > 1 && lastPlayedId) ids = ids.filter(id => id !== lastPlayedId);
+  }
+  queue = shuffleIds(ids);
+}
+function nextTrack() {
+  if (forcedNextId) {
+    const id = forcedNextId; forcedNextId = null;
+    const index = queue.indexOf(id); if (index >= 0) queue.splice(index, 1);
+    const forced = tracks.find(item => item.id === id);
+    if (forced && forced.id !== current?.id && !unplayableTracks.has(forced.id)) { manualQueue.delete(forced.id); playedCycle.add(forced.id); return forced; }
+  }
+  refillQueue();
+  while (queue.length) {
+    const t = tracks.find(item => item.id === queue.shift());
+    if (t && t.id !== current?.id && !unplayableTracks.has(t.id)) { manualQueue.delete(t.id); playedCycle.add(t.id); return t; }
+  }
+  const choices = tracks.filter(t => t.id !== lastPlayedId && !unplayableTracks.has(t.id));
+  if (!choices.length) return tracks.find(t => !unplayableTracks.has(t.id)) || null;
+  const chosen = choices[Math.floor(Math.random() * choices.length)]; playedCycle.add(chosen.id); return chosen;
+}
+function broadcast(chunk) {
+  for (const res of listeners) {
+    if (res.destroyed) { listeners.delete(res); continue; }
+    if (res.writableLength > 1024 * 1024) { res.destroy(); listeners.delete(res); continue; }
+    res.write(chunk);
+  }
+}
+function wakeStation() { if (idleTimer) { clearTimeout(idleTimer); idleTimer = null; } if (idleResolve) { const resolve = idleResolve; idleResolve = null; resolve(); } }
+function clientAddress(req) {
+  if (TRUST_PROXY && typeof req.headers['x-forwarded-for'] === 'string') return req.headers['x-forwarded-for'].split(',')[0].trim();
+  return req.socket.remoteAddress || 'unknown';
+}
+function clientKey(req) { return createHash('sha256').update(clientAddress(req)).digest('hex'); }
+function activeListenerKeys() { const keys = new Set(); for (const response of listeners) if (!response.destroyed && response.radioClientKey) keys.add(response.radioClientKey); return keys; }
+function expireCommunityProposals() {
+  const now = Date.now();
+  for (const proposal of communityProposals) if (['open','waiting'].includes(proposal.status) && proposal.expiresAt <= now) proposal.status = 'expired';
+  while (communityProposals.length > 20) communityProposals.shift();
+  for (let i = communityProposals.length - 1; i >= 0; i--) if (communityProposals[i].status !== 'open' && now - communityProposals[i].expiresAt > 10 * 60 * 1000) communityProposals.splice(i, 1);
+}
+function activateWaitingProposals() {
+  const active = [...activeListenerKeys()];
+  if (active.length < MIN_COMMUNITY_LISTENERS) return;
+  for (const proposal of communityProposals) if (proposal.status === 'waiting') {
+    proposal.electorate = active;
+    proposal.votes = active.includes(proposal.requester) ? { [proposal.requester]: true } : {};
+    proposal.status = 'open';
+    settleCommunityProposal(proposal);
+  }
+}
+function settleCommunityProposal(proposal) {
+  if (proposal.status !== 'open' || !proposal.electorate.length) return;
+  const votes = Object.values(proposal.votes); const threshold = Math.floor(proposal.electorate.length / 2) + 1;
+  if (votes.filter(Boolean).length >= threshold) {
+    proposal.status = 'accepted';
+    if (proposal.type === 'next') {
+      if (proposal.trackId === current?.id) proposal.result = 'already-playing';
+      else { enqueue(proposal.trackId, 0); forcedNextId = proposal.trackId; }
+    } else reshuffleQueue();
+  } else if (votes.filter(value => !value).length >= threshold) proposal.status = 'rejected';
+}
+function reshuffleQueue() { queue = []; forcedNextId = null; manualQueue.clear(); playedCycle.clear(); lastPlayedId = current?.id || lastPlayedId; refillQueue(); }
+function createCommunityProposal(type, trackId, req) {
+  expireCommunityProposals(); activateWaitingProposals();
+  const electorate = [...activeListenerKeys()];
+  const caller = clientKey(req);
+  if (type === 'next') {
+    if (!tracks.some(t => t.id === trackId)) return { status:404, message:'Choose a song from the station library.' };
+    if (trackId === current?.id) return { status:409, message:'That song is already playing.' };
+  }
+  const duplicate = communityProposals.find(p => ['open','waiting'].includes(p.status) && p.type === type && p.trackId === trackId);
+  if (duplicate) return { status:409, message:'A community vote for this request is already open.' };
+  if (communityProposals.filter(p => ['open','waiting'].includes(p.status)).length >= 20) return { status:429, message:'The community queue is full right now. Try again after a request closes.' };
+  const proposal = { id:randomUUID(), type, trackId:trackId || null, requester:caller, electorate:[], votes:{}, status:'waiting', createdAt:Date.now(), expiresAt:Date.now() + COMMUNITY_VOTE_TTL_MS };
+  communityProposals.push(proposal); activateWaitingProposals(); expireCommunityProposals(); return { proposal };
+}
+function castCommunityVote(id, approve, req) {
+  expireCommunityProposals(); activateWaitingProposals(); const proposal = communityProposals.find(p => p.id === id && ['open','waiting'].includes(p.status));
+  if (!proposal) return { status:404, message:'This community vote is closed or expired.' };
+  if (proposal.status === 'waiting') return { status:409, message:`Your request is waiting for ${MIN_COMMUNITY_LISTENERS} listeners from different IP addresses before voting opens.` };
+  if (activeListenerKeys().size < MIN_COMMUNITY_LISTENERS) return { status:409, message:`At least ${MIN_COMMUNITY_LISTENERS} different listeners must be connected while voting.` };
+  const voter = clientKey(req); if (!proposal.electorate.includes(voter) || !activeListenerKeys().has(voter)) return { status:403, message:'You must be one of the active listeners from a different IP to vote.' };
+  if (Object.hasOwn(proposal.votes, voter)) return { status:409, message:'You have already voted on this request.' };
+  proposal.votes[voter] = approve;
+  settleCommunityProposal(proposal);
+  return { proposal };
+}
+function rejectAdmin(res, status, message, retrySeconds = 0) {
+  if (retrySeconds) res.setHeader('retry-after', String(retrySeconds));
+  res.writeHead(status, { 'content-type':'text/plain; charset=utf-8', 'cache-control':'no-store' }); res.end(message);
+}
+
+async function radioLoop() {
+  while (true) {
+    if (stationStopped) {
+      await new Promise(resolve => { stoppedResolve = resolve; });
+      stoppedResolve = null;
+      continue;
+    }
+    wakeStation();
+    const chosen = current || nextTrack();
+    if (!chosen) {
+      current = null;
+      await new Promise(resolve => { idleResolve = resolve; idleTimer = setTimeout(resolve, 2000); });
+      idleTimer = null; idleResolve = null;
+      continue;
+    }
+    current = chosen;
+    lastPlayedId = chosen.id;
+    playedCycle.add(chosen.id);
+    skipRequested = false;
+    pauseRequested = false;
+    const seekSeconds = pausedSeconds; pausedSeconds = 0;
+    await new Promise(resolve => {
+      const seekArgs = seekSeconds > 0 ? ['-ss', seekSeconds.toFixed(3)] : [];
+      const proc = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-re', ...seekArgs, '-i', path.join(MUSIC_DIR, chosen.file), '-vn', '-map_metadata', '-1', '-codec:a', 'libmp3lame', '-b:a', '192k', '-ar', '44100', '-write_xing', '0', '-id3v2_version', '0', '-write_id3v1', '0', '-f', 'mp3', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] });
+      child = proc;
+      childStartedAt = Date.now();
+      let settled = false;
+      let producedAudio = false;
+      const done = () => { if (settled) return; settled = true; if (child === proc) child = null; resolve(); };
+      proc.stdout.on('data', chunk => { producedAudio = true; broadcast(chunk); });
+      proc.on('error', err => { if (!skipRequested && !pauseRequested) { unplayableTracks.add(chosen.id); console.warn(`Cannot play ${chosen.title}: ${err.message}`); } done(); });
+      proc.on('close', code => { if (!skipRequested && !pauseRequested && (code !== 0 || !producedAudio)) { unplayableTracks.add(chosen.id); console.warn(`Could not decode ${chosen.title}; skipping it.`); } done(); });
+    });
+    if (pauseRequested && stationStopped && tracks.some(t => t.id === chosen.id)) continue;
+    current = null; pausedSeconds = 0; pauseRequested = false;
+  }
+}
+refillQueue();
+radioLoop();
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+  res.setHeader('x-content-type-options', 'nosniff');
+  res.setHeader('referrer-policy', 'no-referrer');
+  res.setHeader('x-frame-options', 'DENY');
+  res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");
+  if (req.headers['x-forwarded-proto'] === 'https') res.setHeader('strict-transport-security', 'max-age=63072000; includeSubDomains');
+  if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS', 'access-control-allow-headers': 'content-type,x-filename' }); return res.end(); }
+  if (req.method === 'GET' && url.pathname === '/api/state') return sendState(res, req);
+  if (req.method === 'GET' && url.pathname === '/health') { res.writeHead(200, { 'content-type':'text/plain' }); return res.end('ok'); }
+  if (req.method === 'GET' && url.pathname === '/listen.m3u') {
+    const scheme = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
+    const streamUrl = `${scheme}://${req.headers.host || 'localhost'}/stream.mp3`;
+    res.writeHead(200, { 'content-type':'audio/x-mpegurl; charset=utf-8', 'content-disposition':'inline; filename="afterhours.m3u"', 'access-control-allow-origin':'*' }); return res.end(`#EXTM3U\n#EXTINF:-1,Afterhours Personal Radio\n${streamUrl}\n`);
+  }
+  const publicCommunityPost = req.method === 'POST' && /^\/api\/community\/(?:next|reshuffle|votes\/[\w-]+)$/.test(url.pathname);
+  if (ADMIN_PASSWORD && req.method !== 'GET' && req.method !== 'HEAD' && !(req.method === 'POST' && url.pathname === '/api/upload') && !publicCommunityPost) {
+    const address = clientAddress(req); const now = Date.now();
+    if (authAttempts.size > 10000) { for (const [ip, record] of authAttempts) if (Math.max(record.windowEnd || 0, record.lockedUntil || 0) <= now) authAttempts.delete(ip); saveAuthAttempts(); }
+    const bucket = authAttempts.get(address) || { count: 0, windowEnd: 0, lockedUntil: 0 };
+    if (bucket.lockedUntil > now) return rejectAdmin(res, 423, 'Admin controls are locked for this network address for 365 days after three incorrect passwords.', Math.ceil((bucket.lockedUntil - now) / 1000));
+    if (bucket.windowEnd <= now) { bucket.count = 0; bucket.windowEnd = now + 365 * 24 * 60 * 60 * 1000; }
+    const given = Buffer.from(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
+    const expected = Buffer.from(ADMIN_PASSWORD);
+    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+      bucket.count++; if (bucket.count >= 3) bucket.lockedUntil = now + 365 * 24 * 60 * 60 * 1000; authAttempts.set(address, bucket); saveAuthAttempts();
+      if (bucket.lockedUntil) return rejectAdmin(res, 423, 'Admin controls are locked for this network address for 365 days.', 365 * 24 * 60 * 60);
+      return rejectAdmin(res, 401, 'Enter the station admin password to manage this radio.');
+    }
+    authAttempts.delete(address); saveAuthAttempts();
+  }
+  if (req.method === 'GET' && url.pathname === '/stream.mp3') {
+    res.writeHead(200, { 'content-type':'audio/mpeg', 'cache-control':'no-store, no-cache, must-revalidate', 'icy-name':'Afterhours Personal Radio', 'icy-description':'A personal shuffled music station', 'icy-br': '192', 'access-control-allow-origin':'*', 'connection':'keep-alive' });
+    res.radioClientKey = clientKey(req); res.flushHeaders(); listeners.add(res); wakeStation(); res.on('close', () => listeners.delete(res)); return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/upload') {
+    const address = clientAddress(req); const now = Date.now(); const recent = (uploadAttempts.get(address) || []).filter(ts => now - ts < 60 * 60 * 1000);
+    if (recent.length >= MAX_REQUESTS_PER_HOUR) return rejectAdmin(res, 429, 'Upload request limit reached. Try again in an hour.', 3600);
+    recent.push(now); uploadAttempts.set(address, recent);
+    const uploaderName = String(req.headers['x-uploader-name'] || '').trim();
+    if (!/^[A-Za-z0-9]{3,8}$/.test(uploaderName)) { req.resume(); res.writeHead(400, { 'content-type':'text/plain; charset=utf-8' }); return res.end('Uploader name must be 3 to 8 letters or numbers.'); }
+    let supplied = 'track.mp3'; try { supplied = decodeURIComponent(req.headers['x-filename'] || supplied); } catch {}
+    const ext = path.extname(supplied).toLowerCase();
+    if (!OK_EXT.has(ext)) { res.writeHead(415); return res.end('Use an audio file such as MP3, M4A, WAV, FLAC, OGG or AAC.'); }
+    const id = randomUUID(); const file = `${id}${ext}`; const target = path.join(PENDING_DIR, file); let size = 0; let failed = false; let finished = false;
+    const out = fs.createWriteStream(target, { flags: 'wx' });
+    const failUpload = (status, message) => { if (finished) return; finished = true; try { fs.unlinkSync(target); } catch {} if (!res.destroyed) { res.writeHead(status); res.end(message); } };
+    req.on('data', chunk => { size += chunk.length; if (size > MAX_REQUEST_UPLOAD && !failed) { failed = true; out.destroy(); req.resume(); } });
+    req.on('error', () => { failed = true; out.destroy(); });
+    out.on('error', () => { failed = true; });
+    out.on('close', () => { if (failed && !finished) failUpload(size > MAX_REQUEST_UPLOAD ? 413 : 500, size > MAX_REQUEST_UPLOAD ? 'Upload limit exceeded.' : 'Could not save the uploaded file.'); });
+    out.on('finish', () => {
+      if (failed) return failUpload(size > MAX_REQUEST_UPLOAD ? 413 : 500, size > MAX_REQUEST_UPLOAD ? 'Upload limit exceeded.' : 'Could not save the uploaded file.');
+      if (size === 0) return failUpload(400, 'The file was empty.');
+      finished = true;
+      const t = { id, file, title: safeTitle(supplied), uploaderName, addedAt: new Date().toISOString() };
+      pending.push(t); savePending();
+      res.writeHead(201, { 'content-type':'application/json', 'cache-control':'no-store' }); res.end(JSON.stringify({ ...publicTrack(t), status:'pending' }));
+    });
+    req.pipe(out); return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/admin/session') return sendState(res, req);
+  if (req.method === 'POST' && url.pathname === '/api/community/next') {
+    let body = ''; req.setEncoding('utf8'); req.on('data', chunk => { body += chunk; if (body.length > 10000) req.destroy(); });
+    req.on('end', () => { try { const { id } = JSON.parse(body); const result = createCommunityProposal('next', id, req); if (result.status) { res.writeHead(result.status, { 'content-type':'text/plain; charset=utf-8' }); return res.end(result.message); } return sendState(res, req); } catch { res.writeHead(400); return res.end('Choose a song from the station library.'); } }); return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/community/reshuffle') {
+    const result = createCommunityProposal('reshuffle', null, req); if (result.status) { res.writeHead(result.status, { 'content-type':'text/plain; charset=utf-8' }); return res.end(result.message); } return sendState(res, req);
+  }
+  const communityVoteMatch = url.pathname.match(/^\/api\/community\/votes\/([\w-]+)$/);
+  if (req.method === 'POST' && communityVoteMatch) {
+    let body = ''; req.setEncoding('utf8'); req.on('data', chunk => { body += chunk; if (body.length > 10000) req.destroy(); });
+    req.on('end', () => { try { const { approve } = JSON.parse(body); if (typeof approve !== 'boolean') throw new Error(); const result = castCommunityVote(communityVoteMatch[1], approve, req); if (result.status) { res.writeHead(result.status, { 'content-type':'text/plain; charset=utf-8' }); return res.end(result.message); } return sendState(res, req); } catch { res.writeHead(400); return res.end('Vote must be true or false.'); } }); return;
+  }
+  const previewIssueMatch = url.pathname.match(/^\/api\/(pending|tracks)\/([\w-]+)\/preview$/);
+  if (req.method === 'POST' && previewIssueMatch) {
+    const [, collection, id] = previewIssueMatch; const items = collection === 'pending' ? pending : tracks; const track = items.find(item => item.id === id); if (!track) { res.writeHead(404); return res.end(collection === 'pending' ? 'Pending request not found.' : 'Library track not found.'); }
+    const now = Date.now(); for (const [token, record] of previewTokens) if (record.expiresAt <= now) previewTokens.delete(token);
+    const token = randomUUID(); previewTokens.set(token, { id:track.id, collection, expiresAt:now + 10 * 60 * 1000 });
+    res.writeHead(200, { 'content-type':'application/json; charset=utf-8', 'cache-control':'no-store' }); return res.end(JSON.stringify({ url:`/api/${collection}/${track.id}/preview/${token}` }));
+  }
+  const previewPlayMatch = url.pathname.match(/^\/api\/(pending|tracks)\/([\w-]+)\/preview\/([\w-]+)$/);
+  if (req.method === 'GET' && previewPlayMatch) {
+    const [, collection, id, token] = previewPlayMatch; const grant = previewTokens.get(token);
+    if (!grant || grant.id !== id || grant.collection !== collection || grant.expiresAt <= Date.now()) { previewTokens.delete(token); res.writeHead(403, { 'cache-control':'no-store' }); return res.end('Preview link expired. Sign in and request a new preview.'); }
+    const items = collection === 'pending' ? pending : tracks; const track = items.find(item => item.id === id); if (!track) { res.writeHead(404); return res.end('Track not found.'); }
+    const directory = collection === 'pending' ? PENDING_DIR : MUSIC_DIR; const file = path.join(directory, track.file); let size; try { size = fs.statSync(file).size; } catch { res.writeHead(404); return res.end('Preview file not found.'); }
+    const baseHeaders = { 'content-type':audioMimeType(track.file), 'cache-control':'private, no-store', 'accept-ranges':'bytes', 'x-content-type-options':'nosniff', 'content-disposition':'inline; filename="song-preview"' };
+    const range = req.headers.range;
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!match || (!match[1] && !match[2])) { res.writeHead(416, { ...baseHeaders, 'content-range':`bytes */${size}` }); return res.end(); }
+      let start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2])); let end = match[2] && match[1] ? Number(match[2]) : size - 1;
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || start >= size) { res.writeHead(416, { ...baseHeaders, 'content-range':`bytes */${size}` }); return res.end(); }
+      end = Math.min(end, size - 1); res.writeHead(206, { ...baseHeaders, 'content-length':end - start + 1, 'content-range':`bytes ${start}-${end}/${size}` }); return fs.createReadStream(file, { start, end }).pipe(res);
+    }
+    res.writeHead(200, { ...baseHeaders, 'content-length':size }); return fs.createReadStream(file).pipe(res);
+  }
+  const approveMatch = url.pathname.match(/^\/api\/pending\/([\w-]+)\/approve$/);
+  if (req.method === 'POST' && approveMatch) {
+    const t = pending.find(item => item.id === approveMatch[1]); if (!t) { res.writeHead(404); return res.end('Pending request not found.'); }
+    const from = path.join(PENDING_DIR, t.file); const to = path.join(MUSIC_DIR, t.file);
+    try { fs.renameSync(from, to); pending = pending.filter(item => item.id !== t.id); tracks.push(t); savePending(); saveCatalog(); enqueue(t.id, queue.length); wakeStation(); return sendState(res, req); }
+    catch { res.writeHead(500); return res.end('Could not move the request into the station library.'); }
+  }
+  const pendingDeleteMatch = url.pathname.match(/^\/api\/pending\/([\w-]+)$/);
+  if (req.method === 'DELETE' && pendingDeleteMatch) {
+    const t = pending.find(item => item.id === pendingDeleteMatch[1]); if (!t) { res.writeHead(404); return res.end('Pending request not found.'); }
+    pending = pending.filter(item => item.id !== t.id); try { fs.unlinkSync(path.join(PENDING_DIR, t.file)); } catch {} savePending(); return sendState(res, req);
+  }
+  if (req.method === 'POST' && url.pathname === '/api/skip') {
+    if (!forcedNextId) { refillQueue(); forcedNextId = queue[0] || null; }
+    if (stationStopped) { stationStopped = false; current = null; pausedSeconds = 0; if (stoppedResolve) { const resolve = stoppedResolve; stoppedResolve = null; resolve(); } }
+    else if (child) { skipRequested = true; child.kill('SIGTERM'); }
+    res.writeHead(202); return res.end();
+  }
+  if (req.method === 'POST' && url.pathname === '/api/station/stop') {
+    stationStopped = true;
+    if (child) { pauseRequested = true; pausedSeconds += Math.max(0, (Date.now() - childStartedAt) / 1000); child.kill('SIGTERM'); }
+    wakeStation();
+    res.writeHead(202); return res.end();
+  }
+  if (req.method === 'POST' && url.pathname === '/api/station/start') {
+    stationStopped = false; if (stoppedResolve) { const resolve = stoppedResolve; stoppedResolve = null; resolve(); } wakeStation();
+    res.writeHead(202); return res.end();
+  }
+  if (req.method === 'POST' && url.pathname === '/api/queue') {
+    let body = ''; req.setEncoding('utf8'); req.on('data', c => { body += c; if (body.length > 2_000_000) req.destroy(); });
+    req.on('end', () => { try { const ids = JSON.parse(body); if (!Array.isArray(ids)) throw new Error(); const prior = new Set(queue); const unique = [...new Set(ids)].filter(id => id !== current?.id && tracks.some(t => t.id === id)); for (const id of unique) if (!prior.has(id)) manualQueue.add(id); for (const id of prior) if (!unique.includes(id)) manualQueue.delete(id); queue = unique; refillQueue(); sendState(res, req); } catch { res.writeHead(400); res.end('Expected an array of track IDs.'); } }); return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/queue/reshuffle') { reshuffleQueue(); return sendState(res, req); }
+  if (req.method === 'POST' && url.pathname === '/api/queue/next') {
+    let body = ''; req.setEncoding('utf8'); req.on('data', c => body += c); req.on('end', () => { try { const { id } = JSON.parse(body); if (!enqueue(id, 0)) throw new Error(); sendState(res, req); } catch { res.writeHead(400); res.end('Choose a track from the library.'); } }); return;
+  }
+  const deleteMatch = url.pathname.match(/^\/api\/tracks\/([\w-]+)$/);
+  if (req.method === 'DELETE' && deleteMatch) {
+    const t = tracks.find(item => item.id === deleteMatch[1]); if (!t) { res.writeHead(404); return res.end(); }
+    if (current?.id === t.id) { if (child) { skipRequested = true; child.kill('SIGTERM'); } current = null; pausedSeconds = 0; pauseRequested = false; }
+    tracks = tracks.filter(item => item.id !== t.id); queue = queue.filter(id => id !== t.id); if (forcedNextId === t.id) forcedNextId = null; manualQueue.delete(t.id); playedCycle.delete(t.id); try { fs.unlinkSync(path.join(MUSIC_DIR, t.file)); } catch {} saveCatalog(); refillQueue(); return sendState(res, req);
+  }
+  if (req.method === 'GET') {
+    let pathname; try { pathname = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname); } catch { res.writeHead(400); return res.end('Bad path'); }
+    if (pathname.includes('\0')) { res.writeHead(400); return res.end('Bad path'); }
+    const file = path.resolve(__dirname, 'public', `.${pathname}`);
+    if (!file.startsWith(path.resolve(__dirname, 'public') + path.sep)) { res.writeHead(403); return res.end(); }
+    fs.readFile(file, (err, data) => { if (err) { res.writeHead(404); return res.end('Not found'); } res.writeHead(200, { 'content-type':mimeType(file), 'cache-control':'no-cache' }); res.end(data); }); return;
+  }
+  res.writeHead(404); res.end('Not found');
+});
+server.listen(PORT, '0.0.0.0', () => console.log(`Afterhours radio listening on ${PORT}`));
+if (!ADMIN_PASSWORD) console.warn('RADIO_ADMIN_PASSWORD is unset: station controls are open to anyone who can reach this server.');
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { if (child) child.kill('SIGTERM'); server.close(() => process.exit(0)); });

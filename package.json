@@ -1,0 +1,8 @@
+{
+  "name": "afterhours-radio",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A personal internet radio station with a shared live stream and editable queue.",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=20" }
+}
