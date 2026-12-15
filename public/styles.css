@@ -9,3 +9,59 @@
 .layout{align-items:start}.queue{align-self:start;min-height:0;height:auto}.queue-list{min-width:0;overflow-x:hidden}.qrow{width:100%;min-width:0;overflow:hidden}.qrow .songmeta{min-width:0}.qrow .songname{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.stream-card{margin-top:20px}
 .lockout-note{padding:10px 12px!important;border:1px solid #fc9c7350;border-radius:9px;background:#fc9c730d;color:#f0b4a0!important;font-size:11px!important;line-height:1.5}
 .community-votes{margin-top:22px;padding:15px;border:1px solid var(--line);border-radius:13px;background:#111613}.community-votes-head{display:flex;align-items:center;justify-content:space-between;gap:10px}.community-votes-head h3{margin:0;font:600 14px 'Space Grotesk',sans-serif}.community-votes-head p{margin:5px 0 0;color:var(--muted);font-size:10px;line-height:1.4}.community-votes-head>span{flex:none;color:var(--lime);font:9px 'DM Mono',monospace}.community-vote-list{display:grid;gap:7px;margin-top:13px}.community-vote{padding:10px;border:1px solid #ffffff0d;border-radius:9px;background:#ffffff04}.community-vote-title{font-size:11px;font-weight:600;line-height:1.4}.community-vote-meta{margin-top:4px;color:var(--muted);font-size:10px;line-height:1.45}.community-vote-actions{display:flex;gap:6px;margin-top:8px}.community-vote-actions .mini{height:28px;border:1px solid var(--line);border-radius:7px}.community-vote-actions .vote-yes{color:var(--lime)}.community-vote-actions .vote-no{color:#e7a99d}.community-vote-status{margin-top:8px;color:#c4d1c4;font:9px 'DM Mono',monospace;letter-spacing:.04em}.queue-tools .softbtn{max-width:100%}
+/* Mobile layout: keep controls tappable and prevent long titles from widening the page. */
+@media(max-width:600px){
+  html,body{max-width:100%;overflow-x:hidden}
+  .shell{width:100%;padding:0 14px calc(24px + env(safe-area-inset-bottom))}
+  .topbar{min-height:64px;height:auto;gap:8px}
+  .brand{gap:8px;font-size:14px;white-space:nowrap}
+  .brandmark{width:28px;height:28px;flex:none}
+  .header-actions{gap:0}
+  .header-actions .live{display:none}
+  #adminSignIn{min-height:40px;padding:8px 10px;font-size:11px}
+  .layout{grid-template-columns:minmax(0,1fr);gap:18px;padding-top:24px}
+  .maincol,.queue{min-width:0;width:100%}
+  h1{font-size:clamp(36px,10vw,44px);line-height:1.02}
+  .sub{font-size:13px;line-height:1.5}
+  .station{min-height:250px;margin-top:20px;padding:18px}
+  .station .now{max-width:82%}
+  .station .now .track{font-size:clamp(20px,6vw,25px)}
+  .record{right:-18px;opacity:.38;width:118px;height:118px}
+  .controls{flex-wrap:wrap;gap:8px}
+  .controls .playbtn{width:48px;height:48px}
+  .controls .iconbtn{width:42px;height:42px}
+  .controls .stopbtn{min-height:40px;padding:8px;font-size:10px}
+  .controls .vol{margin-left:auto}
+  .progress{gap:8px;font-size:9px}
+  .progress a{white-space:nowrap}
+  .library-head{gap:10px;align-items:flex-start}
+  .section-title{font-size:15px}
+  .library-head .addbtn{min-height:40px;white-space:nowrap}
+  .library{max-height:420px;overflow-x:hidden}
+  .song{flex-wrap:wrap;gap:8px;padding:9px}
+  .song .art{width:38px;height:38px}
+  .song .songmeta{flex:1 1 calc(100% - 52px);min-width:0}
+  .song .mini{flex:1 1 58px;min-width:0;min-height:38px;padding:5px;font-size:10px}
+  .requests-panel{padding:13px;margin-top:22px}
+  .requests-heading{align-items:flex-start;gap:8px}
+  .requests-heading p{font-size:11px;line-height:1.4}
+  .review-badge{flex:none;font-size:8px}
+  .pending-row{flex-wrap:wrap;gap:8px;padding:8px}
+  .pending-row .songmeta{flex:1 1 calc(100% - 52px);min-width:0}
+  .pending-row .mini{flex:1 1 70px;min-height:38px;padding:6px;font-size:10px}
+  .queue{padding:16px 13px;min-height:0}
+  .queuehead h2{font-size:18px}
+  .queue-tools{margin-top:14px}
+  .queue-tools .softbtn{min-height:40px}
+  .queue-list{max-height:340px;overflow-x:hidden}
+  .qrow{gap:7px;padding:8px 3px}
+  .qnum{width:16px;flex:none}
+  .qrow .art{width:32px;height:32px;flex:none}
+  .qrow .songname{font-size:11px}
+  .qrow .songartist{font-size:9px}
+  .qrow .remove-queued{min-width:38px;min-height:38px;flex:none}
+  .community-votes{margin-top:16px;padding:12px}
+  .community-vote-actions .mini{min-height:38px;min-width:72px}
+  .stream-card{margin-top:16px}
+  .foot{flex-wrap:wrap;line-height:1.5}
+}
