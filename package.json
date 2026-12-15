@@ -4,5 +4,6 @@
   "private": true,
   "description": "A personal internet radio station with a shared live stream and editable queue.",
   "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=20" }
+  "engines": { "node": ">=20" },
+  "dependencies": { "@aws-sdk/client-s3": "3.1190.0" }
 }

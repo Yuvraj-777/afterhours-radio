@@ -3,9 +3,18 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { randomUUID, timingSafeEqual, createHash } = require('node:crypto');
+const { pipeline } = require('node:stream/promises');
+const { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 
 const PORT = Number(process.env.PORT || 8080);
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const R2_BUCKET = process.env.R2_BUCKET || '';
+const R2_ACCOUNT_ID = process.env.R2_ACCOUNT_ID || '';
+const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID || '';
+const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY || '';
+const R2_ENABLED = Boolean(R2_BUCKET || R2_ACCOUNT_ID || R2_ACCESS_KEY_ID || R2_SECRET_ACCESS_KEY);
+if (R2_ENABLED && !(R2_BUCKET && R2_ACCOUNT_ID && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY)) throw new Error('R2 requires R2_BUCKET, R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY.');
+const r2 = R2_ENABLED ? new S3Client({ region:'auto', endpoint:`https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`, credentials:{ accessKeyId:R2_ACCESS_KEY_ID, secretAccessKey:R2_SECRET_ACCESS_KEY } }) : null;
+const DATA_DIR = process.env.DATA_DIR || (R2_ENABLED ? path.join(require('node:os').tmpdir(), 'afterhours-radio') : path.join(__dirname, 'data'));
 const MUSIC_DIR = path.join(DATA_DIR, 'music');
 const PENDING_DIR = path.join(DATA_DIR, 'pending');
 const CATALOG = path.join(DATA_DIR, 'catalog.json');
@@ -41,8 +50,8 @@ function loadAuthAttempts() {
   try { const saved = JSON.parse(fs.readFileSync(AUTH_LOCKS, 'utf8')); return new Map(Object.entries(saved).filter(([ip, v]) => ip && v && (Number(v.windowEnd) > Date.now() || Number(v.lockedUntil) > Date.now()))); }
   catch { return new Map(); }
 }
-let tracks = loadCatalog();
-let pending = loadPending();
+let tracks = [];
+let pending = [];
 let queue = [];
 let manualQueue = new Set();
 let current = null;
@@ -60,14 +69,67 @@ let pausedSeconds = 0;
 let childStartedAt = 0;
 const unplayableTracks = new Set();
 const playedCycle = new Set();
-const authAttempts = loadAuthAttempts();
+const authAttempts = new Map();
 const uploadAttempts = new Map();
 const previewTokens = new Map();
 const communityProposals = [];
 
-function saveCatalog() { fs.writeFileSync(CATALOG, JSON.stringify(tracks, null, 2)); }
-function savePending() { fs.writeFileSync(PENDING_CATALOG, JSON.stringify(pending, null, 2)); }
-function saveAuthAttempts() { fs.writeFileSync(AUTH_LOCKS, JSON.stringify(Object.fromEntries(authAttempts), null, 2)); }
+async function readStoredJson(key, localPath, fallback) {
+  if (r2) {
+    try { const response = await r2.send(new GetObjectCommand({ Bucket:R2_BUCKET, Key:key })); return JSON.parse(await response.Body.transformToString()); }
+    catch (error) { if (error?.$metadata?.httpStatusCode !== 404 && error?.name !== 'NoSuchKey') throw error; }
+  }
+  try { return JSON.parse(fs.readFileSync(localPath, 'utf8')); } catch { return fallback; }
+}
+async function writeStoredJson(key, localPath, value) {
+  const body = JSON.stringify(value, null, 2);
+  fs.writeFileSync(localPath, body);
+  if (r2) await r2.send(new PutObjectCommand({ Bucket:R2_BUCKET, Key:key, Body:body, ContentType:'application/json; charset=utf-8' }));
+}
+async function saveCatalog() { await writeStoredJson('catalog.json', CATALOG, tracks); }
+async function savePending() { await writeStoredJson('pending.json', PENDING_CATALOG, pending); }
+async function saveAuthAttempts() { await writeStoredJson('admin-locks.json', AUTH_LOCKS, Object.fromEntries(authAttempts)); }
+async function storeAudio(key, filePath) {
+  if (r2) await r2.send(new PutObjectCommand({ Bucket:R2_BUCKET, Key:key, Body:fs.createReadStream(filePath), ContentLength:fs.statSync(filePath).size, ContentType:audioMimeType(filePath) }));
+}
+async function deleteAudio(key) { if (r2) await r2.send(new DeleteObjectCommand({ Bucket:R2_BUCKET, Key:key })); }
+async function audioObjectExists(key) {
+  if (!r2) return false;
+  try { await r2.send(new HeadObjectCommand({ Bucket:R2_BUCKET, Key:key })); return true; }
+  catch (error) { if (error?.$metadata?.httpStatusCode === 404 || error?.name === 'NotFound' || error?.name === 'NoSuchKey') return false; throw error; }
+}
+async function ensureAudioFile(track, collection) {
+  if (!track || path.basename(track.file || '') !== track.file) throw new Error('Invalid audio file name in catalog.');
+  const directory = collection === 'pending' ? PENDING_DIR : MUSIC_DIR;
+  const filePath = path.join(directory, track.file);
+  if (fs.existsSync(filePath) || !r2) return filePath;
+  const key = `${collection === 'pending' ? 'pending' : 'music'}/${track.file}`;
+  const response = await r2.send(new GetObjectCommand({ Bucket:R2_BUCKET, Key:key }));
+  await pipeline(response.Body, fs.createWriteStream(filePath, { flags:'wx' }));
+  return filePath;
+}
+async function initializePersistence() {
+  if (r2) {
+    const [savedTracks, savedPending, savedLocks] = await Promise.all([
+      readStoredJson('catalog.json', CATALOG, []), readStoredJson('pending.json', PENDING_CATALOG, []), readStoredJson('admin-locks.json', AUTH_LOCKS, {})
+    ]);
+    tracks = Array.isArray(savedTracks) ? savedTracks.filter(t => t && /^[\w-]+$/.test(t.id) && t.file && path.basename(t.file) === t.file) : [];
+    pending = Array.isArray(savedPending) ? savedPending.filter(t => t && /^[\w-]+$/.test(t.id) && t.file && path.basename(t.file) === t.file) : [];
+    for (const [ip, value] of Object.entries(savedLocks || {})) if (ip && value && (Number(value.windowEnd) > Date.now() || Number(value.lockedUntil) > Date.now())) authAttempts.set(ip, value);
+    let migrated = false;
+    tracks = tracks.map(t => { if (t.uploaderName) return t; migrated = true; return { ...t, uploaderName:'ogyuvraj' }; });
+    for (const [collection, list, directory] of [['music', tracks, MUSIC_DIR], ['pending', pending, PENDING_DIR]]) {
+      for (const track of list) {
+        const localFile = path.join(directory, track.file);
+        if (fs.existsSync(localFile) && !await audioObjectExists(`${collection}/${track.file}`)) await storeAudio(`${collection}/${track.file}`, localFile);
+      }
+    }
+    if (migrated || r2) { await saveCatalog(); await savePending(); await saveAuthAttempts(); }
+  } else {
+    tracks = loadCatalog(); pending = loadPending();
+    for (const [ip, value] of loadAuthAttempts()) authAttempts.set(ip, value);
+  }
+}
 function publicTrack(t) { return { id: t.id, title: t.title, addedAt: t.addedAt, ...(t.uploaderName ? { uploaderName: t.uploaderName } : {}) }; }
 function state(req) { if (!queue.length && tracks.length > 1) refillQueue(); expireCommunityProposals(); activateWaitingProposals(); const key = req ? clientKey(req) : null; const activeIPs = activeListenerKeys(); return { current: current ? publicTrack(current) : null, queue: queue.map(id => tracks.find(t => t.id === id)).filter(Boolean).map(t => ({ ...publicTrack(t), manual: manualQueue.has(t.id) })), library: tracks.map(publicTrack), pending: pending.map(publicTrack).sort((a,b) => b.addedAt.localeCompare(a.addedAt)), communityVotes: communityProposals.slice(-20).reverse().map(p => ({ id:p.id, type:p.type, trackTitle:p.type === 'next' ? tracks.find(t => t.id === p.trackId)?.title || 'Song' : null, yes:Object.values(p.votes).filter(Boolean).length, no:Object.values(p.votes).filter(v => !v).length, electorate:p.electorate.length, needed:Math.floor(p.electorate.length / 2) + 1, myVote:key && Object.hasOwn(p.votes,key) ? p.votes[key] : null, canVote:p.status === 'open' && !!key && p.electorate.includes(key) && activeIPs.has(key) && !Object.hasOwn(p.votes,key), status:p.status, expiresAt:p.expiresAt })), listeners: activeIPs.size, minCommunityListeners:MIN_COMMUNITY_LISTENERS, stopped: stationStopped, streamUrl: '/stream.mp3' }; }
 function sendState(res, req) { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' }); res.end(JSON.stringify(state(req))); }
@@ -202,12 +264,15 @@ async function radioLoop() {
     current = chosen;
     lastPlayedId = chosen.id;
     playedCycle.add(chosen.id);
+    let sourceFile;
+    try { sourceFile = await ensureAudioFile(chosen, 'music'); }
+    catch (error) { unplayableTracks.add(chosen.id); console.warn(`Could not retrieve ${chosen.title}: ${error.message}`); current = null; continue; }
     skipRequested = false;
     pauseRequested = false;
     const seekSeconds = pausedSeconds; pausedSeconds = 0;
     await new Promise(resolve => {
       const seekArgs = seekSeconds > 0 ? ['-ss', seekSeconds.toFixed(3)] : [];
-      const proc = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-re', ...seekArgs, '-i', path.join(MUSIC_DIR, chosen.file), '-vn', '-map_metadata', '-1', '-codec:a', 'libmp3lame', '-b:a', '192k', '-ar', '44100', '-write_xing', '0', '-id3v2_version', '0', '-write_id3v1', '0', '-f', 'mp3', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] });
+      const proc = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-re', ...seekArgs, '-i', sourceFile, '-vn', '-map_metadata', '-1', '-codec:a', 'libmp3lame', '-b:a', '192k', '-ar', '44100', '-write_xing', '0', '-id3v2_version', '0', '-write_id3v1', '0', '-f', 'mp3', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] });
       child = proc;
       childStartedAt = Date.now();
       let settled = false;
@@ -217,14 +282,12 @@ async function radioLoop() {
       proc.on('error', err => { if (!skipRequested && !pauseRequested) { unplayableTracks.add(chosen.id); console.warn(`Cannot play ${chosen.title}: ${err.message}`); } done(); });
       proc.on('close', code => { if (!skipRequested && !pauseRequested && (code !== 0 || !producedAudio)) { unplayableTracks.add(chosen.id); console.warn(`Could not decode ${chosen.title}; skipping it.`); } done(); });
     });
+    if (r2) { try { fs.unlinkSync(sourceFile); } catch {} }
     if (pauseRequested && stationStopped && tracks.some(t => t.id === chosen.id)) continue;
     current = null; pausedSeconds = 0; pauseRequested = false;
   }
 }
-refillQueue();
-radioLoop();
-
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   res.setHeader('x-content-type-options', 'nosniff');
   res.setHeader('referrer-policy', 'no-referrer');
@@ -242,18 +305,18 @@ const server = http.createServer((req, res) => {
   const publicCommunityPost = req.method === 'POST' && /^\/api\/community\/(?:next|reshuffle|votes\/[\w-]+)$/.test(url.pathname);
   if (ADMIN_PASSWORD && req.method !== 'GET' && req.method !== 'HEAD' && !(req.method === 'POST' && url.pathname === '/api/upload') && !publicCommunityPost) {
     const address = clientAddress(req); const now = Date.now();
-    if (authAttempts.size > 10000) { for (const [ip, record] of authAttempts) if (Math.max(record.windowEnd || 0, record.lockedUntil || 0) <= now) authAttempts.delete(ip); saveAuthAttempts(); }
+    if (authAttempts.size > 10000) { for (const [ip, record] of authAttempts) if (Math.max(record.windowEnd || 0, record.lockedUntil || 0) <= now) authAttempts.delete(ip); await saveAuthAttempts().catch(error => console.warn(`Could not persist admin lockouts: ${error.message}`)); }
     const bucket = authAttempts.get(address) || { count: 0, windowEnd: 0, lockedUntil: 0 };
     if (bucket.lockedUntil > now) return rejectAdmin(res, 423, 'Admin controls are locked for this network address for 365 days after three incorrect passwords.', Math.ceil((bucket.lockedUntil - now) / 1000));
     if (bucket.windowEnd <= now) { bucket.count = 0; bucket.windowEnd = now + 365 * 24 * 60 * 60 * 1000; }
     const given = Buffer.from(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
     const expected = Buffer.from(ADMIN_PASSWORD);
     if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
-      bucket.count++; if (bucket.count >= 3) bucket.lockedUntil = now + 365 * 24 * 60 * 60 * 1000; authAttempts.set(address, bucket); saveAuthAttempts();
+      bucket.count++; if (bucket.count >= 3) bucket.lockedUntil = now + 365 * 24 * 60 * 60 * 1000; authAttempts.set(address, bucket); await saveAuthAttempts().catch(error => console.warn(`Could not persist admin lockout: ${error.message}`));
       if (bucket.lockedUntil) return rejectAdmin(res, 423, 'Admin controls are locked for this network address for 365 days.', 365 * 24 * 60 * 60);
       return rejectAdmin(res, 401, 'Enter the station admin password to manage this radio.');
     }
-    authAttempts.delete(address); saveAuthAttempts();
+    authAttempts.delete(address); await saveAuthAttempts().catch(error => console.warn(`Could not persist admin lockouts: ${error.message}`));
   }
   if (req.method === 'GET' && url.pathname === '/stream.mp3') {
     res.writeHead(200, { 'content-type':'audio/mpeg', 'cache-control':'no-store, no-cache, must-revalidate', 'icy-name':'Afterhours Personal Radio', 'icy-description':'A personal shuffled music station', 'icy-br': '192', 'access-control-allow-origin':'*', 'connection':'keep-alive' });
@@ -275,12 +338,16 @@ const server = http.createServer((req, res) => {
     req.on('error', () => { failed = true; out.destroy(); });
     out.on('error', () => { failed = true; });
     out.on('close', () => { if (failed && !finished) failUpload(size > MAX_REQUEST_UPLOAD ? 413 : 500, size > MAX_REQUEST_UPLOAD ? 'Upload limit exceeded.' : 'Could not save the uploaded file.'); });
-    out.on('finish', () => {
+    out.on('finish', async () => {
       if (failed) return failUpload(size > MAX_REQUEST_UPLOAD ? 413 : 500, size > MAX_REQUEST_UPLOAD ? 'Upload limit exceeded.' : 'Could not save the uploaded file.');
       if (size === 0) return failUpload(400, 'The file was empty.');
-      finished = true;
       const t = { id, file, title: safeTitle(supplied), uploaderName, addedAt: new Date().toISOString() };
-      pending.push(t); savePending();
+      try {
+        await storeAudio(`pending/${file}`, target);
+        pending.push(t); await savePending();
+        finished = true;
+        if (r2) { try { fs.unlinkSync(target); } catch {} }
+      } catch (error) { pending = pending.filter(item => item.id !== id); await deleteAudio(`pending/${file}`).catch(() => {}); return failUpload(500, 'Could not store the request. Please try again.'); }
       res.writeHead(201, { 'content-type':'application/json', 'cache-control':'no-store' }); res.end(JSON.stringify({ ...publicTrack(t), status:'pending' }));
     });
     req.pipe(out); return;
@@ -310,8 +377,9 @@ const server = http.createServer((req, res) => {
     const [, collection, id, token] = previewPlayMatch; const grant = previewTokens.get(token);
     if (!grant || grant.id !== id || grant.collection !== collection || grant.expiresAt <= Date.now()) { previewTokens.delete(token); res.writeHead(403, { 'cache-control':'no-store' }); return res.end('Preview link expired. Sign in and request a new preview.'); }
     const items = collection === 'pending' ? pending : tracks; const track = items.find(item => item.id === id); if (!track) { res.writeHead(404); return res.end('Track not found.'); }
-    const directory = collection === 'pending' ? PENDING_DIR : MUSIC_DIR; const file = path.join(directory, track.file); let size; try { size = fs.statSync(file).size; } catch { res.writeHead(404); return res.end('Preview file not found.'); }
+    let file; let size; try { file = await ensureAudioFile(track, collection); size = fs.statSync(file).size; } catch { res.writeHead(404); return res.end('Preview file not found.'); }
     const baseHeaders = { 'content-type':audioMimeType(track.file), 'cache-control':'private, no-store', 'accept-ranges':'bytes', 'x-content-type-options':'nosniff', 'content-disposition':'inline; filename="song-preview"' };
+    if (r2) res.on('close', () => { try { fs.unlinkSync(file); } catch {} });
     const range = req.headers.range;
     if (range) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(range);
@@ -326,13 +394,26 @@ const server = http.createServer((req, res) => {
   if (req.method === 'POST' && approveMatch) {
     const t = pending.find(item => item.id === approveMatch[1]); if (!t) { res.writeHead(404); return res.end('Pending request not found.'); }
     const from = path.join(PENDING_DIR, t.file); const to = path.join(MUSIC_DIR, t.file);
-    try { fs.renameSync(from, to); pending = pending.filter(item => item.id !== t.id); tracks.push(t); savePending(); saveCatalog(); enqueue(t.id, queue.length); wakeStation(); return sendState(res, req); }
+    try {
+      if (r2) await storeAudio(`music/${t.file}`, await ensureAudioFile(t, 'pending'));
+      else fs.renameSync(from, to);
+      const previousPending = pending; const previousTracks = tracks;
+      pending = pending.filter(item => item.id !== t.id); tracks = [...tracks, t];
+      try { await savePending(); await saveCatalog(); }
+      catch (error) { pending = previousPending; tracks = previousTracks; if (r2) await deleteAudio(`music/${t.file}`).catch(() => {}); else { try { fs.renameSync(to, from); } catch {} } throw error; }
+      if (r2) await deleteAudio(`pending/${t.file}`).catch(error => console.warn(`Could not remove the old pending object: ${error.message}`));
+      if (r2) { try { fs.unlinkSync(from); } catch {} }
+      enqueue(t.id, queue.length); wakeStation(); return sendState(res, req);
+    }
     catch { res.writeHead(500); return res.end('Could not move the request into the station library.'); }
   }
   const pendingDeleteMatch = url.pathname.match(/^\/api\/pending\/([\w-]+)$/);
   if (req.method === 'DELETE' && pendingDeleteMatch) {
     const t = pending.find(item => item.id === pendingDeleteMatch[1]); if (!t) { res.writeHead(404); return res.end('Pending request not found.'); }
-    pending = pending.filter(item => item.id !== t.id); try { fs.unlinkSync(path.join(PENDING_DIR, t.file)); } catch {} savePending(); return sendState(res, req);
+    const previousPending = pending; pending = pending.filter(item => item.id !== t.id);
+    try { await savePending(); } catch { pending = previousPending; res.writeHead(500); return res.end('Could not update the request list.'); }
+    await deleteAudio(`pending/${t.file}`).catch(error => console.warn(`Could not remove the deleted request object: ${error.message}`));
+    try { fs.unlinkSync(path.join(PENDING_DIR, t.file)); } catch {} return sendState(res, req);
   }
   if (req.method === 'POST' && url.pathname === '/api/skip') {
     if (!forcedNextId) { refillQueue(); forcedNextId = queue[0] || null; }
@@ -362,7 +443,10 @@ const server = http.createServer((req, res) => {
   if (req.method === 'DELETE' && deleteMatch) {
     const t = tracks.find(item => item.id === deleteMatch[1]); if (!t) { res.writeHead(404); return res.end(); }
     if (current?.id === t.id) { if (child) { skipRequested = true; child.kill('SIGTERM'); } current = null; pausedSeconds = 0; pauseRequested = false; }
-    tracks = tracks.filter(item => item.id !== t.id); queue = queue.filter(id => id !== t.id); if (forcedNextId === t.id) forcedNextId = null; manualQueue.delete(t.id); playedCycle.delete(t.id); try { fs.unlinkSync(path.join(MUSIC_DIR, t.file)); } catch {} saveCatalog(); refillQueue(); return sendState(res, req);
+    const previousTracks = tracks; tracks = tracks.filter(item => item.id !== t.id);
+    try { await saveCatalog(); } catch { tracks = previousTracks; res.writeHead(500); return res.end('Could not update the station library.'); }
+    await deleteAudio(`music/${t.file}`).catch(error => console.warn(`Could not remove the deleted song object: ${error.message}`));
+    queue = queue.filter(id => id !== t.id); if (forcedNextId === t.id) forcedNextId = null; manualQueue.delete(t.id); playedCycle.delete(t.id); try { fs.unlinkSync(path.join(MUSIC_DIR, t.file)); } catch {} refillQueue(); return sendState(res, req);
   }
   if (req.method === 'GET') {
     let pathname; try { pathname = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname); } catch { res.writeHead(400); return res.end('Bad path'); }
@@ -373,6 +457,12 @@ const server = http.createServer((req, res) => {
   }
   res.writeHead(404); res.end('Not found');
 });
-server.listen(PORT, '0.0.0.0', () => console.log(`Afterhours radio listening on ${PORT}`));
+async function startServer() {
+  await initializePersistence();
+  refillQueue();
+  radioLoop().catch(error => console.error('Radio playback loop stopped:', error));
+  server.listen(PORT, '0.0.0.0', () => console.log(`Afterhours radio listening on ${PORT}${r2 ? ' with R2 storage' : ''}`));
+}
+startServer().catch(error => { console.error(`Could not initialize station storage: ${error.message}`); process.exit(1); });
 if (!ADMIN_PASSWORD) console.warn('RADIO_ADMIN_PASSWORD is unset: station controls are open to anyone who can reach this server.');
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { if (child) child.kill('SIGTERM'); server.close(() => process.exit(0)); });

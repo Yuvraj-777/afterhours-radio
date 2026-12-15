@@ -2,16 +2,12 @@ services:
   - type: web
     name: afterhours-radio
     runtime: docker
-    plan: 0.5c-512mb
+    plan: free
     region: singapore
     branch: render
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
     autoDeployTrigger: commit
-    disk:
-      name: radio-data
-      mountPath: /data
-      sizeGB: 10
     envVars:
       - key: RADIO_ADMIN_PASSWORD
         sync: false
@@ -23,3 +19,13 @@ services:
         value: "1"
       - key: CLIENT_IP_HEADER
         value: cf-connecting-ip
+      - key: DATA_DIR
+        value: /tmp/afterhours-radio
+      - key: R2_BUCKET
+        sync: false
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
