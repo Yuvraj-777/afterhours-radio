@@ -289,8 +289,8 @@ async function copyPendingAudioToLibrary(track) {
   if (objectStore) {
     const destination = `music/${track.file}`;
     if (await audioObjectExists(destination)) return false;
-    const source = encodeURIComponent(`${STORAGE_BUCKET}/pending/${track.file}`).replace(/%2F/g, '/');
-    await objectStore.send(new CopyObjectCommand({ Bucket:STORAGE_BUCKET, Key:destination, CopySource:`/${source}` }));
+    const source = `${STORAGE_BUCKET}/pending/${track.file}`;
+    await objectStore.send(new CopyObjectCommand({ Bucket:STORAGE_BUCKET, Key:destination, CopySource:source }));
     return true;
   }
   fs.renameSync(path.join(PENDING_DIR, track.file), path.join(MUSIC_DIR, track.file));
