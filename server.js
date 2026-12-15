@@ -362,13 +362,20 @@ const server = http.createServer(async (req, res) => {
     res.radioClientKey = clientKey(req); res.flushHeaders(); listeners.add(res); wakeStation(); res.on('close', () => listeners.delete(res)); return;
   }
   if (req.method === 'POST' && url.pathname === '/api/upload') {
-    if (!admitUpload(req, res)) return;
-    const uploaderName = String(req.headers['x-uploader-name'] || '').trim();
+    let reservation = null;
+    const reservationId = String(req.headers['x-direct-upload-id'] || '');
+    if (objectStore && /^[0-9a-f-]{36}$/i.test(reservationId)) {
+      try { const candidate = await readStoredJson(`upload-sessions/${reservationId}.json`, '', null); if (candidate?.id === reservationId && candidate.expiresAt > Date.now()) reservation = candidate; }
+      catch (error) { console.warn(`Could not validate upload fallback: ${error.message}`); }
+      if (!reservation) { res.writeHead(403); return res.end('Upload fallback expired. Please select the song again.'); }
+    }
+    if (!reservation && !admitUpload(req, res)) return;
+    const uploaderName = reservation?.uploaderName || String(req.headers['x-uploader-name'] || '').trim();
     if (!/^[A-Za-z0-9]{3,8}$/.test(uploaderName)) { req.resume(); res.writeHead(400, { 'content-type':'text/plain; charset=utf-8' }); return res.end('Uploader name must be 3 to 8 letters or numbers.'); }
     let supplied = 'track.mp3'; try { supplied = decodeURIComponent(req.headers['x-filename'] || supplied); } catch {}
     const ext = path.extname(supplied).toLowerCase();
     if (!OK_EXT.has(ext)) { res.writeHead(415); return res.end('Use an audio file such as MP3, M4A, WAV, FLAC, OGG or AAC.'); }
-    const id = randomUUID(); const file = `${id}${ext}`; const target = path.join(PENDING_DIR, file); let size = 0; let failed = false; let finished = false;
+    const id = reservation?.id || randomUUID(); const file = reservation?.file || `${id}${ext}`; const target = path.join(PENDING_DIR, file); let size = 0; let failed = false; let finished = false;
     const out = fs.createWriteStream(target, { flags: 'wx' });
     const failUpload = (status, message) => { if (finished) return; finished = true; try { fs.unlinkSync(target); } catch {} if (!res.destroyed) { res.writeHead(status); res.end(message); } };
     req.on('data', chunk => { size += chunk.length; if (size > MAX_REQUEST_UPLOAD && !failed) { failed = true; out.destroy(); req.resume(); } });
@@ -378,10 +385,12 @@ const server = http.createServer(async (req, res) => {
     out.on('finish', async () => {
       if (failed) return failUpload(size > MAX_REQUEST_UPLOAD ? 413 : 500, size > MAX_REQUEST_UPLOAD ? 'Upload limit exceeded.' : 'Could not save the uploaded file.');
       if (size === 0) return failUpload(400, 'The file was empty.');
-      const t = { id, file, title: safeTitle(supplied), uploaderName, addedAt: new Date().toISOString() };
+      if (reservation && size !== reservation.size) return failUpload(400, 'The uploaded file size changed. Please select the song again.');
+      const t = { id, file, title: reservation?.title || safeTitle(supplied), uploaderName, addedAt: new Date().toISOString() };
       try {
         await storeAudio(`pending/${file}`, target);
         pending.push(t); await savePending();
+        if (reservation) await deleteAudio(`upload-sessions/${reservation.id}.json`).catch(() => {});
         finished = true;
         if (objectStore) { try { fs.unlinkSync(target); } catch {} }
       } catch (error) { pending = pending.filter(item => item.id !== id); await deleteAudio(`pending/${file}`).catch(() => {}); return failUpload(500, 'Could not store the request. Please try again.'); }
