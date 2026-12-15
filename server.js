@@ -4,7 +4,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { randomUUID, timingSafeEqual, createHash } = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
-const { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
+const { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, HeadObjectCommand, CopyObjectCommand } = require('@aws-sdk/client-s3');
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 
 const PORT = Number(process.env.PORT || 8080);
@@ -76,6 +76,8 @@ const unplayableTracks = new Set();
 const playedCycle = new Set();
 const authAttempts = new Map();
 const uploadAttempts = new Map();
+const uploadSessions = new Map();
+let approvalChain = Promise.resolve();
 const previewTokens = new Map();
 const communityProposals = [];
 
@@ -271,6 +273,64 @@ function readJsonBody(req, limit = 12000) {
     req.on('error', reject);
   });
 }
+function withApprovalLock(task) {
+  const result = approvalChain.then(task, task);
+  approvalChain = result.catch(() => {});
+  return result;
+}
+function approvalFailureReason(error) {
+  const status = error?.$metadata?.httpStatusCode;
+  if (status === 403) return 'Backblaze denied access. Check that the app key has Read and Write access to this bucket.';
+  if (status === 404) return 'The uploaded audio is missing from the bucket. Re-upload this song.';
+  if (status >= 500) return 'Backblaze had a temporary error. Try again.';
+  return `Storage error (${error?.name || 'unknown'}). Check the Render logs for details.`;
+}
+async function copyPendingAudioToLibrary(track) {
+  if (objectStore) {
+    const destination = `music/${track.file}`;
+    if (await audioObjectExists(destination)) return false;
+    const source = encodeURIComponent(`${STORAGE_BUCKET}/pending/${track.file}`).replace(/%2F/g, '/');
+    await objectStore.send(new CopyObjectCommand({ Bucket:STORAGE_BUCKET, Key:destination, CopySource:`/${source}` }));
+    return true;
+  }
+  fs.renameSync(path.join(PENDING_DIR, track.file), path.join(MUSIC_DIR, track.file));
+  return true;
+}
+async function approvePendingBatch(ids) {
+  const chosen = pending.filter(track => ids.includes(track.id));
+  const ready = []; const failed = [];
+  for (const track of chosen) {
+    try { ready.push({ track, copiedHere:await copyPendingAudioToLibrary(track) }); }
+    catch (error) { console.error(`Could not copy pending audio ${track.id}:`, error?.name, error?.$metadata?.httpStatusCode); failed.push({ id:track.id, title:track.title, reason:approvalFailureReason(error) }); }
+  }
+  if (!ready.length) return { approved:0, failed };
+  const previousTracks = tracks; const previousPending = pending;
+  const approvedIds = new Set(ready.map(item => item.track.id));
+  tracks = [...tracks, ...ready.map(item => item.track)];
+  pending = pending.filter(item => !approvedIds.has(item.id));
+  try { await saveCatalog(); await savePending(); }
+  catch (error) {
+    console.error('Could not save approved-song catalogs:', error?.name, error?.$metadata?.httpStatusCode);
+    tracks = previousTracks; pending = previousPending;
+    await saveCatalog().catch(rollbackError => console.error('Catalog rollback failed:', rollbackError?.name, rollbackError?.$metadata?.httpStatusCode));
+    await savePending().catch(rollbackError => console.error('Pending-list rollback failed:', rollbackError?.name, rollbackError?.$metadata?.httpStatusCode));
+    for (const item of ready) {
+      if (!item.copiedHere) continue;
+      if (objectStore) await deleteAudio(`music/${item.track.file}`).catch(() => {});
+      else { try { fs.renameSync(path.join(MUSIC_DIR, item.track.file), path.join(PENDING_DIR, item.track.file)); } catch {} }
+    }
+    const reason = approvalFailureReason(error);
+    return { approved:0, failed:[...failed, ...ready.map(item => ({ id:item.track.id, title:item.track.title, reason }))] };
+  }
+  for (const item of ready) {
+    const track = item.track;
+    if (objectStore) await deleteAudio(`pending/${track.file}`).catch(error => console.warn(`Could not remove pending copy ${track.id}:`, error?.name, error?.$metadata?.httpStatusCode));
+    else { try { fs.unlinkSync(path.join(PENDING_DIR, track.file)); } catch {} }
+    enqueue(track.id, queue.length);
+  }
+  wakeStation();
+  return { approved:ready.length, failed };
+}
 
 async function radioLoop() {
   while (true) {
@@ -365,9 +425,10 @@ const server = http.createServer(async (req, res) => {
     let reservation = null;
     const reservationId = String(req.headers['x-direct-upload-id'] || '');
     if (objectStore && /^[0-9a-f-]{36}$/i.test(reservationId)) {
-      try { const candidate = await readStoredJson(`upload-sessions/${reservationId}.json`, '', null); if (candidate?.id === reservationId && candidate.expiresAt > Date.now()) reservation = candidate; }
+      reservation = uploadSessions.get(reservationId) || null;
+      try { if (!reservation) { const candidate = await readStoredJson(`upload-sessions/${reservationId}.json`, '', null); if (candidate?.id === reservationId) reservation = candidate; } }
       catch (error) { console.warn(`Could not validate upload fallback: ${error.message}`); }
-      if (!reservation) { res.writeHead(403); return res.end('Upload fallback expired. Please select the song again.'); }
+      if (!reservation || reservation.expiresAt <= Date.now()) { uploadSessions.delete(reservationId); res.writeHead(403); return res.end('Upload fallback expired. Please select the song again.'); }
     }
     if (!reservation && !admitUpload(req, res)) return;
     const uploaderName = reservation?.uploaderName || String(req.headers['x-uploader-name'] || '').trim();
@@ -390,7 +451,7 @@ const server = http.createServer(async (req, res) => {
       try {
         await storeAudio(`pending/${file}`, target);
         pending.push(t); await savePending();
-        if (reservation) await deleteAudio(`upload-sessions/${reservation.id}.json`).catch(() => {});
+        if (reservation) { uploadSessions.delete(reservation.id); await deleteAudio(`upload-sessions/${reservation.id}.json`).catch(() => {}); }
         finished = true;
         if (objectStore) { try { fs.unlinkSync(target); } catch {} }
       } catch (error) { pending = pending.filter(item => item.id !== id); await deleteAudio(`pending/${file}`).catch(() => {}); return failUpload(500, 'Could not store the request. Please try again.'); }
@@ -414,6 +475,7 @@ const server = http.createServer(async (req, res) => {
       const session = { id, file, title:safeTitle(supplied), uploaderName, size, contentType, expiresAt:Date.now() + 60 * 60 * 1000 };
       const url = await getSignedUrl(objectStore, new PutObjectCommand({ Bucket:STORAGE_BUCKET, Key:`pending/${file}`, ContentType:contentType }), { expiresIn:3600 });
       await objectStore.send(new PutObjectCommand({ Bucket:STORAGE_BUCKET, Key:`upload-sessions/${id}.json`, Body:JSON.stringify(session), ContentType:'application/json; charset=utf-8' }));
+      uploadSessions.set(id, session);
       res.writeHead(200, { 'content-type':'application/json; charset=utf-8', 'cache-control':'no-store' });
       return res.end(JSON.stringify({ uploadId:id, url, headers:{ 'Content-Type':contentType } }));
     } catch (error) { console.warn(`Could not prepare direct upload: ${error.message}`); if (!res.headersSent) { res.writeHead(400); res.end('Could not prepare direct upload.'); } }
@@ -423,18 +485,20 @@ const server = http.createServer(async (req, res) => {
     let uploadId;
     try { ({ uploadId } = await readJsonBody(req)); } catch (error) { res.writeHead(400); return res.end(error.message); }
     if (typeof uploadId !== 'string' || !/^[0-9a-f-]{36}$/i.test(uploadId)) { res.writeHead(400); return res.end('Invalid upload ID.'); }
-    const sessionKey = `upload-sessions/${uploadId}.json`;
-    let session;
-    try { session = await readStoredJson(sessionKey, '', null); } catch (error) { console.warn(`Could not read upload session: ${error.message}`); res.writeHead(503); return res.end('Could not verify the upload. Please retry.'); }
-    if (!session || session.id !== uploadId || session.expiresAt <= Date.now()) { res.writeHead(410); return res.end('Upload expired. Please select the song again.'); }
     const existing = pending.find(item => item.id === uploadId);
     if (existing) { res.writeHead(200, { 'content-type':'application/json' }); return res.end(JSON.stringify({ ...publicTrack(existing), status:'pending' })); }
+    const sessionKey = `upload-sessions/${uploadId}.json`;
+    let session;
+    session = uploadSessions.get(uploadId) || null;
+    try { if (!session) session = await readStoredJson(sessionKey, '', null); } catch (error) { console.warn(`Could not read upload session: ${error.message}`); res.writeHead(503); return res.end('Could not verify the upload. Please retry.'); }
+    if (!session || session.id !== uploadId || session.expiresAt <= Date.now()) { res.writeHead(410); return res.end('Upload expired. Please select the song again.'); }
     try {
       const head = await objectStore.send(new HeadObjectCommand({ Bucket:STORAGE_BUCKET, Key:`pending/${session.file}` }));
       if (head.ContentLength !== session.size || head.ContentLength > MAX_REQUEST_UPLOAD) { await deleteAudio(`pending/${session.file}`); res.writeHead(400); return res.end('Uploaded file size did not match. Please retry.'); }
       const track = { id:session.id, file:session.file, title:session.title, uploaderName:session.uploaderName, addedAt:new Date().toISOString() };
       pending.push(track);
       try { await savePending(); } catch (error) { pending = pending.filter(item => item.id !== track.id); throw error; }
+      uploadSessions.delete(uploadId);
       await deleteAudio(sessionKey).catch(() => {});
       res.writeHead(201, { 'content-type':'application/json; charset=utf-8', 'cache-control':'no-store' });
       return res.end(JSON.stringify({ ...publicTrack(track), status:'pending' }));
@@ -478,22 +542,18 @@ const server = http.createServer(async (req, res) => {
     }
     res.writeHead(200, { ...baseHeaders, 'content-length':size }); return fs.createReadStream(file).pipe(res);
   }
+  if (req.method === 'POST' && url.pathname === '/api/pending/approve-all') {
+    const ids = pending.map(track => track.id);
+    const summary = await withApprovalLock(() => approvePendingBatch(ids));
+    res.writeHead(200, { 'content-type':'application/json; charset=utf-8', 'cache-control':'no-store' });
+    return res.end(JSON.stringify({ ...state(req), approvalSummary:summary }));
+  }
   const approveMatch = url.pathname.match(/^\/api\/pending\/([\w-]+)\/approve$/);
   if (req.method === 'POST' && approveMatch) {
-    const t = pending.find(item => item.id === approveMatch[1]); if (!t) { res.writeHead(404); return res.end('Pending request not found.'); }
-    const from = path.join(PENDING_DIR, t.file); const to = path.join(MUSIC_DIR, t.file);
-    try {
-      if (objectStore) await storeAudio(`music/${t.file}`, await ensureAudioFile(t, 'pending'));
-      else fs.renameSync(from, to);
-      const previousPending = pending; const previousTracks = tracks;
-      pending = pending.filter(item => item.id !== t.id); tracks = [...tracks, t];
-      try { await savePending(); await saveCatalog(); }
-      catch (error) { pending = previousPending; tracks = previousTracks; if (objectStore) await deleteAudio(`music/${t.file}`).catch(() => {}); else { try { fs.renameSync(to, from); } catch {} } throw error; }
-      if (objectStore) await deleteAudio(`pending/${t.file}`).catch(error => console.warn(`Could not remove the old pending object: ${error.message}`));
-      if (objectStore) { try { fs.unlinkSync(from); } catch {} }
-      enqueue(t.id, queue.length); wakeStation(); return sendState(res, req);
-    }
-    catch { res.writeHead(500); return res.end('Could not move the request into the station library.'); }
+    const track = pending.find(item => item.id === approveMatch[1]); if (!track) { res.writeHead(404); return res.end('Pending request not found.'); }
+    const summary = await withApprovalLock(() => approvePendingBatch([track.id]));
+    if (!summary.approved) { res.writeHead(500, { 'content-type':'text/plain; charset=utf-8' }); return res.end(summary.failed[0]?.reason || 'Could not approve the song.'); }
+    return sendState(res, req);
   }
   const pendingDeleteMatch = url.pathname.match(/^\/api\/pending\/([\w-]+)$/);
   if (req.method === 'DELETE' && pendingDeleteMatch) {
