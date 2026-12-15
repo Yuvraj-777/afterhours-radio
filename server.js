@@ -31,6 +31,7 @@ const COMMUNITY_VOTE_TTL_MS = 5 * 60 * 1000;
 const ADMIN_PASSWORD = process.env.RADIO_ADMIN_PASSWORD || '';
 const TRUST_PROXY = process.env.TRUST_PROXY === '1';
 const CLIENT_IP_HEADER = String(process.env.CLIENT_IP_HEADER || 'x-forwarded-for').toLowerCase();
+const SYNC_LOCAL_FILES_TO_OBJECT_STORAGE = process.env.SYNC_LOCAL_FILES_TO_OBJECT_STORAGE === '1';
 const OK_EXT = new Set(['.mp3', '.m4a', '.aac', '.wav', '.flac', '.ogg', '.opus', '.aiff', '.wma']);
 fs.mkdirSync(MUSIC_DIR, { recursive: true });
 fs.mkdirSync(PENDING_DIR, { recursive: true });
@@ -72,6 +73,8 @@ let pauseRequested = false;
 let pausedSeconds = 0;
 let childStartedAt = 0;
 let pendingSaveChain = Promise.resolve();
+let storageReady = false;
+let storageError = '';
 const unplayableTracks = new Set();
 const playedCycle = new Set();
 const authAttempts = new Map();
@@ -130,20 +133,22 @@ async function initializePersistence() {
     for (const [ip, value] of Object.entries(savedLocks || {})) if (ip && value && (Number(value.windowEnd) > Date.now() || Number(value.lockedUntil) > Date.now())) authAttempts.set(ip, value);
     let migrated = false;
     tracks = tracks.map(t => { if (t.uploaderName) return t; migrated = true; return { ...t, uploaderName:'ogyuvraj' }; });
-    for (const [collection, list, directory] of [['music', tracks, MUSIC_DIR], ['pending', pending, PENDING_DIR]]) {
-      for (const track of list) {
-        const localFile = path.join(directory, track.file);
-        if (fs.existsSync(localFile) && !await audioObjectExists(`${collection}/${track.file}`)) await storeAudio(`${collection}/${track.file}`, localFile);
+    if (SYNC_LOCAL_FILES_TO_OBJECT_STORAGE) {
+      for (const [collection, list, directory] of [['music', tracks, MUSIC_DIR], ['pending', pending, PENDING_DIR]]) {
+        for (const track of list) {
+          const localFile = path.join(directory, track.file);
+          if (fs.existsSync(localFile) && !await audioObjectExists(`${collection}/${track.file}`)) await storeAudio(`${collection}/${track.file}`, localFile);
+        }
       }
     }
-    if (migrated || objectStore) { await saveCatalog(); await savePending(); await saveAuthAttempts(); }
+    if (migrated) await saveCatalog();
   } else {
     tracks = loadCatalog(); pending = loadPending();
     for (const [ip, value] of loadAuthAttempts()) authAttempts.set(ip, value);
   }
 }
 function publicTrack(t) { return { id: t.id, title: t.title, addedAt: t.addedAt, ...(t.uploaderName ? { uploaderName: t.uploaderName } : {}) }; }
-function state(req) { if (!queue.length && tracks.length > 1) refillQueue(); expireCommunityProposals(); activateWaitingProposals(); const key = req ? clientKey(req) : null; const activeIPs = activeListenerKeys(); return { current: current ? publicTrack(current) : null, queue: queue.map(id => tracks.find(t => t.id === id)).filter(Boolean).map(t => ({ ...publicTrack(t), manual: manualQueue.has(t.id) })), library: tracks.map(publicTrack), pending: pending.map(publicTrack).sort((a,b) => b.addedAt.localeCompare(a.addedAt)), communityVotes: communityProposals.slice(-20).reverse().map(p => ({ id:p.id, type:p.type, trackTitle:p.type === 'next' ? tracks.find(t => t.id === p.trackId)?.title || 'Song' : null, yes:Object.values(p.votes).filter(Boolean).length, no:Object.values(p.votes).filter(v => !v).length, electorate:p.electorate.length, needed:Math.floor(p.electorate.length / 2) + 1, myVote:key && Object.hasOwn(p.votes,key) ? p.votes[key] : null, canVote:p.status === 'open' && !!key && p.electorate.includes(key) && activeIPs.has(key) && !Object.hasOwn(p.votes,key), status:p.status, expiresAt:p.expiresAt })), listeners: activeIPs.size, minCommunityListeners:MIN_COMMUNITY_LISTENERS, stopped: stationStopped, directUpload:Boolean(objectStore), streamUrl: '/stream.mp3' }; }
+function state(req) { if (!queue.length && tracks.length > 1) refillQueue(); expireCommunityProposals(); activateWaitingProposals(); const key = req ? clientKey(req) : null; const activeIPs = activeListenerKeys(); return { current: current ? publicTrack(current) : null, queue: queue.map(id => tracks.find(t => t.id === id)).filter(Boolean).map(t => ({ ...publicTrack(t), manual: manualQueue.has(t.id) })), library: tracks.map(publicTrack), pending: pending.map(publicTrack).sort((a,b) => b.addedAt.localeCompare(a.addedAt)), communityVotes: communityProposals.slice(-20).reverse().map(p => ({ id:p.id, type:p.type, trackTitle:p.type === 'next' ? tracks.find(t => t.id === p.trackId)?.title || 'Song' : null, yes:Object.values(p.votes).filter(Boolean).length, no:Object.values(p.votes).filter(v => !v).length, electorate:p.electorate.length, needed:Math.floor(p.electorate.length / 2) + 1, myVote:key && Object.hasOwn(p.votes,key) ? p.votes[key] : null, canVote:p.status === 'open' && !!key && p.electorate.includes(key) && activeIPs.has(key) && !Object.hasOwn(p.votes,key), status:p.status, expiresAt:p.expiresAt })), listeners: activeIPs.size, minCommunityListeners:MIN_COMMUNITY_LISTENERS, stopped: stationStopped, directUpload:Boolean(objectStore), streamUrl: '/stream.mp3', storageReady, storageError }; }
 function sendState(res, req) { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' }); res.end(JSON.stringify(state(req))); }
 function mimeType(file) { return ({ '.html':'text/html; charset=utf-8', '.css':'text/css; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.svg':'image/svg+xml' })[path.extname(file)] || 'application/octet-stream'; }
 function audioMimeType(file) { return ({ '.mp3':'audio/mpeg', '.m4a':'audio/mp4', '.aac':'audio/aac', '.wav':'audio/wav', '.flac':'audio/flac', '.ogg':'audio/ogg', '.opus':'audio/ogg', '.aiff':'audio/aiff', '.wma':'audio/x-ms-wma' })[path.extname(file).toLowerCase()] || 'application/octet-stream'; }
@@ -394,6 +399,8 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS', 'access-control-allow-headers': 'content-type,x-filename' }); return res.end(); }
   if (req.method === 'GET' && url.pathname === '/api/state') return sendState(res, req);
   if (req.method === 'GET' && url.pathname === '/health') { res.writeHead(200, { 'content-type':'text/plain' }); return res.end('ok'); }
+  if (!storageReady && url.pathname.startsWith('/api/')) { res.writeHead(503, { 'content-type':'text/plain; charset=utf-8', 'retry-after':'60' }); return res.end('Station storage is temporarily unavailable. The server is retrying automatically.'); }
+  if (!storageReady && url.pathname === '/stream.mp3') { res.writeHead(503, { 'content-type':'text/plain; charset=utf-8', 'retry-after':'60' }); return res.end('Station storage is temporarily unavailable.'); }
   if (req.method === 'GET' && url.pathname === '/listen.m3u') {
     const scheme = req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';
     const streamUrl = `${scheme}://${req.headers.host || 'localhost'}/stream.mp3`;
@@ -605,21 +612,36 @@ const server = http.createServer(async (req, res) => {
   }
   res.writeHead(404); res.end('Not found');
 });
-async function startServer() {
-  await initializePersistence();
-  // Render can stop a free instance while idle. Every fresh process starts a
-  // new randomized cycle and resumes the station without requiring admin action.
-  stationStopped = false;
-  current = null;
-  queue = [];
-  forcedNextId = null;
-  manualQueue.clear();
-  playedCycle.clear();
-  lastPlayedId = null;
-  refillQueue();
-  superviseRadio();
-  server.listen(PORT, '0.0.0.0', () => console.log(`Afterhours radio listening on ${PORT}${objectStore ? ' with object storage' : ''}`));
+async function initializeWithRetry() {
+  let delay = 30_000;
+  while (!storageReady) {
+    try {
+      await initializePersistence();
+      // Render can stop a free instance while idle. Every fresh process starts a
+      // new randomized cycle and resumes the station without requiring admin action.
+      stationStopped = false;
+      current = null;
+      queue = [];
+      forcedNextId = null;
+      manualQueue.clear();
+      playedCycle.clear();
+      lastPlayedId = null;
+      refillQueue();
+      storageReady = true;
+      storageError = '';
+      superviseRadio();
+      console.log('Station storage initialized; radio playback started.');
+    } catch (error) {
+      storageError = 'Backblaze storage is temporarily unavailable. The station is retrying automatically.';
+      console.error(`Could not initialize station storage; retrying in ${Math.round(delay / 1000)}s: ${error.message}`);
+      await new Promise(resolve => setTimeout(resolve, delay));
+      delay = Math.min(delay * 2, 15 * 60_000);
+    }
+  }
 }
-startServer().catch(error => { console.error(`Could not initialize station storage: ${error.message}`); process.exit(1); });
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Afterhours radio web server listening on ${PORT}; waiting for storage initialization.`);
+  initializeWithRetry();
+});
 if (!ADMIN_PASSWORD) console.warn('RADIO_ADMIN_PASSWORD is unset: station controls are open to anyone who can reach this server.');
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { if (child) child.kill('SIGTERM'); server.close(() => process.exit(0)); });
