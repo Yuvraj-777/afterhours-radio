@@ -33,6 +33,7 @@ Keep the credentials out of GitHub, chat, and website code. If a key has been ex
 - B2 stores approved songs, pending uploads, catalogs, and admin lockout records.
 - Audio is fetched from B2 to temporary local storage when played or previewed.
 - Queue, current song, playback position, listeners, and community votes reset if Render restarts or sleeps.
+- When the service starts again, it automatically shuffles the available library and starts radio playback. Website listeners who already pressed Play will attempt to reconnect after a temporary stream interruption.
 - The station may take time to wake. Render Free cannot guarantee a continuously available stream.
 
 The server listens on Render's `PORT`, binds to `0.0.0.0`, and uses `CF-Connecting-IP` for listener and lockout keys behind Render's proxy. The endpoints are `/health`, `/stream.mp3`, and `/listen.m3u`.

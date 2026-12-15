@@ -288,6 +288,17 @@ async function radioLoop() {
     current = null; pausedSeconds = 0; pauseRequested = false;
   }
 }
+async function superviseRadio() {
+  while (true) {
+    try { await radioLoop(); }
+    catch (error) {
+      console.error('Radio playback loop failed; restarting playback shortly:', error);
+      if (child) { try { child.kill('SIGTERM'); } catch {} child = null; }
+      current = null;
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+  }
+}
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   res.setHeader('x-content-type-options', 'nosniff');
@@ -460,8 +471,17 @@ const server = http.createServer(async (req, res) => {
 });
 async function startServer() {
   await initializePersistence();
+  // Render can stop a free instance while idle. Every fresh process starts a
+  // new randomized cycle and resumes the station without requiring admin action.
+  stationStopped = false;
+  current = null;
+  queue = [];
+  forcedNextId = null;
+  manualQueue.clear();
+  playedCycle.clear();
+  lastPlayedId = null;
   refillQueue();
-  radioLoop().catch(error => console.error('Radio playback loop stopped:', error));
+  superviseRadio();
   server.listen(PORT, '0.0.0.0', () => console.log(`Afterhours radio listening on ${PORT}${objectStore ? ' with object storage' : ''}`));
 }
 startServer().catch(error => { console.error(`Could not initialize station storage: ${error.message}`); process.exit(1); });
