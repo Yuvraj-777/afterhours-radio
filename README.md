@@ -46,7 +46,6 @@ Three incorrect passwords lock admin access from that network address for 365 da
 
 - Website: `http://localhost:8080/`
 - Audio stream: `http://localhost:8080/stream.mp3`
-- Radio-app playlist: `http://localhost:8080/listen.m3u`
 
 For a public site, use HTTPS and replace `localhost:8080` with your domain. The stream is internet radio; it does not transmit FM frequencies.
 
