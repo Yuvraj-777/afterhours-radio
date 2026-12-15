@@ -5,6 +5,7 @@ const { spawn } = require('node:child_process');
 const { randomUUID, timingSafeEqual, createHash } = require('node:crypto');
 const { pipeline } = require('node:stream/promises');
 const { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 
 const PORT = Number(process.env.PORT || 8080);
 const STORAGE_BUCKET = process.env.STORAGE_BUCKET || '';
@@ -14,7 +15,9 @@ const STORAGE_ACCESS_KEY_ID = process.env.STORAGE_ACCESS_KEY_ID || '';
 const STORAGE_SECRET_ACCESS_KEY = process.env.STORAGE_SECRET_ACCESS_KEY || '';
 const STORAGE_ENABLED = Boolean(STORAGE_BUCKET || STORAGE_ENDPOINT || STORAGE_REGION || STORAGE_ACCESS_KEY_ID || STORAGE_SECRET_ACCESS_KEY);
 if (STORAGE_ENABLED && !(STORAGE_BUCKET && STORAGE_ENDPOINT && STORAGE_REGION && STORAGE_ACCESS_KEY_ID && STORAGE_SECRET_ACCESS_KEY)) throw new Error('Object storage requires STORAGE_BUCKET, STORAGE_ENDPOINT, STORAGE_REGION, STORAGE_ACCESS_KEY_ID, and STORAGE_SECRET_ACCESS_KEY.');
-const objectStore = STORAGE_ENABLED ? new S3Client({ region:STORAGE_REGION, endpoint:STORAGE_ENDPOINT.startsWith('http') ? STORAGE_ENDPOINT : `https://${STORAGE_ENDPOINT}`, forcePathStyle:true, credentials:{ accessKeyId:STORAGE_ACCESS_KEY_ID, secretAccessKey:STORAGE_SECRET_ACCESS_KEY } }) : null;
+const STORAGE_ENDPOINT_URL = STORAGE_ENDPOINT ? (STORAGE_ENDPOINT.startsWith('http') ? STORAGE_ENDPOINT : `https://${STORAGE_ENDPOINT}`) : '';
+const STORAGE_ORIGIN = STORAGE_ENDPOINT_URL ? new URL(STORAGE_ENDPOINT_URL).origin : '';
+const objectStore = STORAGE_ENABLED ? new S3Client({ region:STORAGE_REGION, endpoint:STORAGE_ENDPOINT_URL, forcePathStyle:true, credentials:{ accessKeyId:STORAGE_ACCESS_KEY_ID, secretAccessKey:STORAGE_SECRET_ACCESS_KEY } }) : null;
 const DATA_DIR = process.env.DATA_DIR || (STORAGE_ENABLED ? path.join(require('node:os').tmpdir(), 'afterhours-radio') : path.join(__dirname, 'data'));
 const MUSIC_DIR = path.join(DATA_DIR, 'music');
 const PENDING_DIR = path.join(DATA_DIR, 'pending');
@@ -68,6 +71,7 @@ let stoppedResolve = null;
 let pauseRequested = false;
 let pausedSeconds = 0;
 let childStartedAt = 0;
+let pendingSaveChain = Promise.resolve();
 const unplayableTracks = new Set();
 const playedCycle = new Set();
 const authAttempts = new Map();
@@ -88,7 +92,12 @@ async function writeStoredJson(key, localPath, value) {
   if (objectStore) await objectStore.send(new PutObjectCommand({ Bucket:STORAGE_BUCKET, Key:key, Body:body, ContentType:'application/json; charset=utf-8' }));
 }
 async function saveCatalog() { await writeStoredJson('catalog.json', CATALOG, tracks); }
-async function savePending() { await writeStoredJson('pending.json', PENDING_CATALOG, pending); }
+function savePending() {
+  const snapshot = pending.slice();
+  const save = pendingSaveChain.then(() => writeStoredJson('pending.json', PENDING_CATALOG, snapshot));
+  pendingSaveChain = save.catch(() => {});
+  return save;
+}
 async function saveAuthAttempts() { await writeStoredJson('admin-locks.json', AUTH_LOCKS, Object.fromEntries(authAttempts)); }
 async function storeAudio(key, filePath) {
   if (objectStore) await objectStore.send(new PutObjectCommand({ Bucket:STORAGE_BUCKET, Key:key, Body:fs.createReadStream(filePath), ContentLength:fs.statSync(filePath).size, ContentType:audioMimeType(filePath) }));
@@ -132,7 +141,7 @@ async function initializePersistence() {
   }
 }
 function publicTrack(t) { return { id: t.id, title: t.title, addedAt: t.addedAt, ...(t.uploaderName ? { uploaderName: t.uploaderName } : {}) }; }
-function state(req) { if (!queue.length && tracks.length > 1) refillQueue(); expireCommunityProposals(); activateWaitingProposals(); const key = req ? clientKey(req) : null; const activeIPs = activeListenerKeys(); return { current: current ? publicTrack(current) : null, queue: queue.map(id => tracks.find(t => t.id === id)).filter(Boolean).map(t => ({ ...publicTrack(t), manual: manualQueue.has(t.id) })), library: tracks.map(publicTrack), pending: pending.map(publicTrack).sort((a,b) => b.addedAt.localeCompare(a.addedAt)), communityVotes: communityProposals.slice(-20).reverse().map(p => ({ id:p.id, type:p.type, trackTitle:p.type === 'next' ? tracks.find(t => t.id === p.trackId)?.title || 'Song' : null, yes:Object.values(p.votes).filter(Boolean).length, no:Object.values(p.votes).filter(v => !v).length, electorate:p.electorate.length, needed:Math.floor(p.electorate.length / 2) + 1, myVote:key && Object.hasOwn(p.votes,key) ? p.votes[key] : null, canVote:p.status === 'open' && !!key && p.electorate.includes(key) && activeIPs.has(key) && !Object.hasOwn(p.votes,key), status:p.status, expiresAt:p.expiresAt })), listeners: activeIPs.size, minCommunityListeners:MIN_COMMUNITY_LISTENERS, stopped: stationStopped, streamUrl: '/stream.mp3' }; }
+function state(req) { if (!queue.length && tracks.length > 1) refillQueue(); expireCommunityProposals(); activateWaitingProposals(); const key = req ? clientKey(req) : null; const activeIPs = activeListenerKeys(); return { current: current ? publicTrack(current) : null, queue: queue.map(id => tracks.find(t => t.id === id)).filter(Boolean).map(t => ({ ...publicTrack(t), manual: manualQueue.has(t.id) })), library: tracks.map(publicTrack), pending: pending.map(publicTrack).sort((a,b) => b.addedAt.localeCompare(a.addedAt)), communityVotes: communityProposals.slice(-20).reverse().map(p => ({ id:p.id, type:p.type, trackTitle:p.type === 'next' ? tracks.find(t => t.id === p.trackId)?.title || 'Song' : null, yes:Object.values(p.votes).filter(Boolean).length, no:Object.values(p.votes).filter(v => !v).length, electorate:p.electorate.length, needed:Math.floor(p.electorate.length / 2) + 1, myVote:key && Object.hasOwn(p.votes,key) ? p.votes[key] : null, canVote:p.status === 'open' && !!key && p.electorate.includes(key) && activeIPs.has(key) && !Object.hasOwn(p.votes,key), status:p.status, expiresAt:p.expiresAt })), listeners: activeIPs.size, minCommunityListeners:MIN_COMMUNITY_LISTENERS, stopped: stationStopped, directUpload:Boolean(objectStore), streamUrl: '/stream.mp3' }; }
 function sendState(res, req) { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' }); res.end(JSON.stringify(state(req))); }
 function mimeType(file) { return ({ '.html':'text/html; charset=utf-8', '.css':'text/css; charset=utf-8', '.js':'text/javascript; charset=utf-8', '.svg':'image/svg+xml' })[path.extname(file)] || 'application/octet-stream'; }
 function audioMimeType(file) { return ({ '.mp3':'audio/mpeg', '.m4a':'audio/mp4', '.aac':'audio/aac', '.wav':'audio/wav', '.flac':'audio/flac', '.ogg':'audio/ogg', '.opus':'audio/ogg', '.aiff':'audio/aiff', '.wma':'audio/x-ms-wma' })[path.extname(file).toLowerCase()] || 'application/octet-stream'; }
@@ -246,6 +255,22 @@ function rejectAdmin(res, status, message, retrySeconds = 0) {
   if (retrySeconds) res.setHeader('retry-after', String(retrySeconds));
   res.writeHead(status, { 'content-type':'text/plain; charset=utf-8', 'cache-control':'no-store' }); res.end(message);
 }
+function admitUpload(req, res) {
+  const adminUpload = Boolean(ADMIN_PASSWORD && req.headers.authorization);
+  if (adminUpload) return true;
+  const address = clientAddress(req); const now = Date.now(); const recent = (uploadAttempts.get(address) || []).filter(ts => now - ts < 60 * 60 * 1000);
+  if (recent.length >= MAX_REQUESTS_PER_HOUR) { rejectAdmin(res, 429, 'Upload request limit reached. Try again in an hour, or log in as admin for a large batch.', 3600); return false; }
+  recent.push(now); uploadAttempts.set(address, recent); return true;
+}
+function readJsonBody(req, limit = 12000) {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', chunk => { body += chunk; if (body.length > limit) { reject(new Error('Request body too large.')); req.destroy(); } });
+    req.on('end', () => { try { resolve(JSON.parse(body)); } catch { reject(new Error('Invalid request body.')); } });
+    req.on('error', reject);
+  });
+}
 
 async function radioLoop() {
   while (true) {
@@ -304,7 +329,7 @@ const server = http.createServer(async (req, res) => {
   res.setHeader('x-content-type-options', 'nosniff');
   res.setHeader('referrer-policy', 'no-referrer');
   res.setHeader('x-frame-options', 'DENY');
-  res.setHeader('content-security-policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'");
+  res.setHeader('content-security-policy', `default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'${STORAGE_ORIGIN ? ` ${STORAGE_ORIGIN}` : ''}; font-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'`);
   if (req.headers['x-forwarded-proto'] === 'https') res.setHeader('strict-transport-security', 'max-age=63072000; includeSubDomains');
   if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,POST,PUT,DELETE,OPTIONS', 'access-control-allow-headers': 'content-type,x-filename' }); return res.end(); }
   if (req.method === 'GET' && url.pathname === '/api/state') return sendState(res, req);
@@ -315,7 +340,9 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'content-type':'audio/x-mpegurl; charset=utf-8', 'content-disposition':'inline; filename="afterhours.m3u"', 'access-control-allow-origin':'*' }); return res.end(`#EXTM3U\n#EXTINF:-1,Afterhours Personal Radio\n${streamUrl}\n`);
   }
   const publicCommunityPost = req.method === 'POST' && /^\/api\/community\/(?:next|reshuffle|votes\/[\w-]+)$/.test(url.pathname);
-  if (ADMIN_PASSWORD && req.method !== 'GET' && req.method !== 'HEAD' && !(req.method === 'POST' && url.pathname === '/api/upload') && !publicCommunityPost) {
+  const uploadPath = req.method === 'POST' && ['/api/upload','/api/upload/sign','/api/upload/complete'].includes(url.pathname);
+  const anonymousUpload = uploadPath && !req.headers.authorization;
+  if (ADMIN_PASSWORD && req.method !== 'GET' && req.method !== 'HEAD' && !anonymousUpload && !publicCommunityPost) {
     const address = clientAddress(req); const now = Date.now();
     if (authAttempts.size > 10000) { for (const [ip, record] of authAttempts) if (Math.max(record.windowEnd || 0, record.lockedUntil || 0) <= now) authAttempts.delete(ip); await saveAuthAttempts().catch(error => console.warn(`Could not persist admin lockouts: ${error.message}`)); }
     const bucket = authAttempts.get(address) || { count: 0, windowEnd: 0, lockedUntil: 0 };
@@ -335,9 +362,7 @@ const server = http.createServer(async (req, res) => {
     res.radioClientKey = clientKey(req); res.flushHeaders(); listeners.add(res); wakeStation(); res.on('close', () => listeners.delete(res)); return;
   }
   if (req.method === 'POST' && url.pathname === '/api/upload') {
-    const address = clientAddress(req); const now = Date.now(); const recent = (uploadAttempts.get(address) || []).filter(ts => now - ts < 60 * 60 * 1000);
-    if (recent.length >= MAX_REQUESTS_PER_HOUR) return rejectAdmin(res, 429, 'Upload request limit reached. Try again in an hour.', 3600);
-    recent.push(now); uploadAttempts.set(address, recent);
+    if (!admitUpload(req, res)) return;
     const uploaderName = String(req.headers['x-uploader-name'] || '').trim();
     if (!/^[A-Za-z0-9]{3,8}$/.test(uploaderName)) { req.resume(); res.writeHead(400, { 'content-type':'text/plain; charset=utf-8' }); return res.end('Uploader name must be 3 to 8 letters or numbers.'); }
     let supplied = 'track.mp3'; try { supplied = decodeURIComponent(req.headers['x-filename'] || supplied); } catch {}
@@ -363,6 +388,48 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(201, { 'content-type':'application/json', 'cache-control':'no-store' }); res.end(JSON.stringify({ ...publicTrack(t), status:'pending' }));
     });
     req.pipe(out); return;
+  }
+  if (req.method === 'POST' && url.pathname === '/api/upload/sign') {
+    if (!objectStore) { res.writeHead(501); return res.end('Direct cloud upload is not configured.'); }
+    if (!admitUpload(req, res)) return;
+    try {
+      const body = await readJsonBody(req);
+      const uploaderName = String(body.uploaderName || '').trim();
+      const supplied = String(body.fileName || '');
+      const ext = path.extname(supplied).toLowerCase();
+      const size = Number(body.size);
+      if (!/^[A-Za-z0-9]{3,8}$/.test(uploaderName)) { res.writeHead(400); return res.end('Uploader name must be 3 to 8 letters or numbers.'); }
+      if (!OK_EXT.has(ext)) { res.writeHead(415); return res.end('Use an audio file such as MP3, M4A, WAV, FLAC, OGG or AAC.'); }
+      if (!Number.isSafeInteger(size) || size < 1 || size > MAX_REQUEST_UPLOAD) { res.writeHead(413); return res.end(`Each song must be between 1 byte and ${Math.floor(MAX_REQUEST_UPLOAD / (1024 * 1024))} MB.`); }
+      const id = randomUUID(); const file = `${id}${ext}`; const contentType = audioMimeType(file);
+      const session = { id, file, title:safeTitle(supplied), uploaderName, size, contentType, expiresAt:Date.now() + 60 * 60 * 1000 };
+      const url = await getSignedUrl(objectStore, new PutObjectCommand({ Bucket:STORAGE_BUCKET, Key:`pending/${file}`, ContentType:contentType }), { expiresIn:3600 });
+      await objectStore.send(new PutObjectCommand({ Bucket:STORAGE_BUCKET, Key:`upload-sessions/${id}.json`, Body:JSON.stringify(session), ContentType:'application/json; charset=utf-8' }));
+      res.writeHead(200, { 'content-type':'application/json; charset=utf-8', 'cache-control':'no-store' });
+      return res.end(JSON.stringify({ uploadId:id, url, headers:{ 'Content-Type':contentType } }));
+    } catch (error) { console.warn(`Could not prepare direct upload: ${error.message}`); if (!res.headersSent) { res.writeHead(400); res.end('Could not prepare direct upload.'); } }
+  }
+  if (req.method === 'POST' && url.pathname === '/api/upload/complete') {
+    if (!objectStore) { res.writeHead(501); return res.end('Direct cloud upload is not configured.'); }
+    let uploadId;
+    try { ({ uploadId } = await readJsonBody(req)); } catch (error) { res.writeHead(400); return res.end(error.message); }
+    if (typeof uploadId !== 'string' || !/^[0-9a-f-]{36}$/i.test(uploadId)) { res.writeHead(400); return res.end('Invalid upload ID.'); }
+    const sessionKey = `upload-sessions/${uploadId}.json`;
+    let session;
+    try { session = await readStoredJson(sessionKey, '', null); } catch (error) { console.warn(`Could not read upload session: ${error.message}`); res.writeHead(503); return res.end('Could not verify the upload. Please retry.'); }
+    if (!session || session.id !== uploadId || session.expiresAt <= Date.now()) { res.writeHead(410); return res.end('Upload expired. Please select the song again.'); }
+    const existing = pending.find(item => item.id === uploadId);
+    if (existing) { res.writeHead(200, { 'content-type':'application/json' }); return res.end(JSON.stringify({ ...publicTrack(existing), status:'pending' })); }
+    try {
+      const head = await objectStore.send(new HeadObjectCommand({ Bucket:STORAGE_BUCKET, Key:`pending/${session.file}` }));
+      if (head.ContentLength !== session.size || head.ContentLength > MAX_REQUEST_UPLOAD) { await deleteAudio(`pending/${session.file}`); res.writeHead(400); return res.end('Uploaded file size did not match. Please retry.'); }
+      const track = { id:session.id, file:session.file, title:session.title, uploaderName:session.uploaderName, addedAt:new Date().toISOString() };
+      pending.push(track);
+      try { await savePending(); } catch (error) { pending = pending.filter(item => item.id !== track.id); throw error; }
+      await deleteAudio(sessionKey).catch(() => {});
+      res.writeHead(201, { 'content-type':'application/json; charset=utf-8', 'cache-control':'no-store' });
+      return res.end(JSON.stringify({ ...publicTrack(track), status:'pending' }));
+    } catch (error) { console.warn(`Could not finish direct upload: ${error.message}`); res.writeHead(500); return res.end('Could not finish storing the request. Please retry.'); }
   }
   if (req.method === 'POST' && url.pathname === '/api/admin/session') return sendState(res, req);
   if (req.method === 'POST' && url.pathname === '/api/community/next') {

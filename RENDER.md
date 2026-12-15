@@ -11,6 +11,7 @@ Render Free may sleep after idle time or restart. B2 keeps uploaded files, but t
 3. Create a standard key restricted to this bucket, with **Read and Write** access. Do not use the Master Application Key.
 4. Save the key ID and application key securely. The application key is shown only once.
 5. From the bucket details, copy the S3 endpoint and region. For EU Central, the endpoint is typically `s3.eu-central-003.backblazeb2.com` and the region is `eu-central-003`; use the exact values shown for your bucket.
+6. Add a CORS rule to the private bucket so the browser can upload directly. Allow your exact Render website origin (for example, `https://afterhours-radio.onrender.com`) for the S3-compatible API. The rule needs the `s3_put` operation, `*` allowed headers, and a 3600-second max age. Keep the origin restricted to your Render site. CORS permits the browser request; it does not make the bucket public. See [Backblaze CORS rules](https://www.backblaze.com/docs/cloud-storage-cross-origin-resource-sharing-rules).
 
 ## 2. Deploy the Blueprint
 
@@ -31,6 +32,7 @@ Keep the credentials out of GitHub, chat, and website code. If a key has been ex
 ## What persists
 
 - B2 stores approved songs, pending uploads, catalogs, and admin lockout records.
+- The browser uploads each file directly to a short-lived, single-object B2 URL. Song bytes do not pass through Render; the application key remains on the server.
 - Audio is fetched from B2 to temporary local storage when played or previewed.
 - Queue, current song, playback position, listeners, and community votes reset if Render restarts or sleeps.
 - When the service starts again, it automatically shuffles the available library and starts radio playback. Website listeners who already pressed Play will attempt to reconnect after a temporary stream interruption.
