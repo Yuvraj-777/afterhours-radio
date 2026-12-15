@@ -21,11 +21,13 @@ services:
         value: cf-connecting-ip
       - key: DATA_DIR
         value: /tmp/afterhours-radio
-      - key: R2_BUCKET
+      - key: STORAGE_BUCKET
         sync: false
-      - key: R2_ACCOUNT_ID
+      - key: STORAGE_ENDPOINT
         sync: false
-      - key: R2_ACCESS_KEY_ID
+      - key: STORAGE_REGION
         sync: false
-      - key: R2_SECRET_ACCESS_KEY
+      - key: STORAGE_ACCESS_KEY_ID
+        sync: false
+      - key: STORAGE_SECRET_ACCESS_KEY
         sync: false

@@ -7,14 +7,15 @@ const { pipeline } = require('node:stream/promises');
 const { S3Client, GetObjectCommand, PutObjectCommand, DeleteObjectCommand, HeadObjectCommand } = require('@aws-sdk/client-s3');
 
 const PORT = Number(process.env.PORT || 8080);
-const R2_BUCKET = process.env.R2_BUCKET || '';
-const R2_ACCOUNT_ID = process.env.R2_ACCOUNT_ID || '';
-const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID || '';
-const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY || '';
-const R2_ENABLED = Boolean(R2_BUCKET || R2_ACCOUNT_ID || R2_ACCESS_KEY_ID || R2_SECRET_ACCESS_KEY);
-if (R2_ENABLED && !(R2_BUCKET && R2_ACCOUNT_ID && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY)) throw new Error('R2 requires R2_BUCKET, R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, and R2_SECRET_ACCESS_KEY.');
-const r2 = R2_ENABLED ? new S3Client({ region:'auto', endpoint:`https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com`, credentials:{ accessKeyId:R2_ACCESS_KEY_ID, secretAccessKey:R2_SECRET_ACCESS_KEY } }) : null;
-const DATA_DIR = process.env.DATA_DIR || (R2_ENABLED ? path.join(require('node:os').tmpdir(), 'afterhours-radio') : path.join(__dirname, 'data'));
+const STORAGE_BUCKET = process.env.STORAGE_BUCKET || '';
+const STORAGE_ENDPOINT = process.env.STORAGE_ENDPOINT || '';
+const STORAGE_REGION = process.env.STORAGE_REGION || '';
+const STORAGE_ACCESS_KEY_ID = process.env.STORAGE_ACCESS_KEY_ID || '';
+const STORAGE_SECRET_ACCESS_KEY = process.env.STORAGE_SECRET_ACCESS_KEY || '';
+const STORAGE_ENABLED = Boolean(STORAGE_BUCKET || STORAGE_ENDPOINT || STORAGE_REGION || STORAGE_ACCESS_KEY_ID || STORAGE_SECRET_ACCESS_KEY);
+if (STORAGE_ENABLED && !(STORAGE_BUCKET && STORAGE_ENDPOINT && STORAGE_REGION && STORAGE_ACCESS_KEY_ID && STORAGE_SECRET_ACCESS_KEY)) throw new Error('Object storage requires STORAGE_BUCKET, STORAGE_ENDPOINT, STORAGE_REGION, STORAGE_ACCESS_KEY_ID, and STORAGE_SECRET_ACCESS_KEY.');
+const objectStore = STORAGE_ENABLED ? new S3Client({ region:STORAGE_REGION, endpoint:STORAGE_ENDPOINT.startsWith('http') ? STORAGE_ENDPOINT : `https://${STORAGE_ENDPOINT}`, forcePathStyle:true, credentials:{ accessKeyId:STORAGE_ACCESS_KEY_ID, secretAccessKey:STORAGE_SECRET_ACCESS_KEY } }) : null;
+const DATA_DIR = process.env.DATA_DIR || (STORAGE_ENABLED ? path.join(require('node:os').tmpdir(), 'afterhours-radio') : path.join(__dirname, 'data'));
 const MUSIC_DIR = path.join(DATA_DIR, 'music');
 const PENDING_DIR = path.join(DATA_DIR, 'pending');
 const CATALOG = path.join(DATA_DIR, 'catalog.json');
@@ -75,8 +76,8 @@ const previewTokens = new Map();
 const communityProposals = [];
 
 async function readStoredJson(key, localPath, fallback) {
-  if (r2) {
-    try { const response = await r2.send(new GetObjectCommand({ Bucket:R2_BUCKET, Key:key })); return JSON.parse(await response.Body.transformToString()); }
+  if (objectStore) {
+    try { const response = await objectStore.send(new GetObjectCommand({ Bucket:STORAGE_BUCKET, Key:key })); return JSON.parse(await response.Body.transformToString()); }
     catch (error) { if (error?.$metadata?.httpStatusCode !== 404 && error?.name !== 'NoSuchKey') throw error; }
   }
   try { return JSON.parse(fs.readFileSync(localPath, 'utf8')); } catch { return fallback; }
@@ -84,32 +85,32 @@ async function readStoredJson(key, localPath, fallback) {
 async function writeStoredJson(key, localPath, value) {
   const body = JSON.stringify(value, null, 2);
   fs.writeFileSync(localPath, body);
-  if (r2) await r2.send(new PutObjectCommand({ Bucket:R2_BUCKET, Key:key, Body:body, ContentType:'application/json; charset=utf-8' }));
+  if (objectStore) await objectStore.send(new PutObjectCommand({ Bucket:STORAGE_BUCKET, Key:key, Body:body, ContentType:'application/json; charset=utf-8' }));
 }
 async function saveCatalog() { await writeStoredJson('catalog.json', CATALOG, tracks); }
 async function savePending() { await writeStoredJson('pending.json', PENDING_CATALOG, pending); }
 async function saveAuthAttempts() { await writeStoredJson('admin-locks.json', AUTH_LOCKS, Object.fromEntries(authAttempts)); }
 async function storeAudio(key, filePath) {
-  if (r2) await r2.send(new PutObjectCommand({ Bucket:R2_BUCKET, Key:key, Body:fs.createReadStream(filePath), ContentLength:fs.statSync(filePath).size, ContentType:audioMimeType(filePath) }));
+  if (objectStore) await objectStore.send(new PutObjectCommand({ Bucket:STORAGE_BUCKET, Key:key, Body:fs.createReadStream(filePath), ContentLength:fs.statSync(filePath).size, ContentType:audioMimeType(filePath) }));
 }
-async function deleteAudio(key) { if (r2) await r2.send(new DeleteObjectCommand({ Bucket:R2_BUCKET, Key:key })); }
+async function deleteAudio(key) { if (objectStore) await objectStore.send(new DeleteObjectCommand({ Bucket:STORAGE_BUCKET, Key:key })); }
 async function audioObjectExists(key) {
-  if (!r2) return false;
-  try { await r2.send(new HeadObjectCommand({ Bucket:R2_BUCKET, Key:key })); return true; }
+  if (!objectStore) return false;
+  try { await objectStore.send(new HeadObjectCommand({ Bucket:STORAGE_BUCKET, Key:key })); return true; }
   catch (error) { if (error?.$metadata?.httpStatusCode === 404 || error?.name === 'NotFound' || error?.name === 'NoSuchKey') return false; throw error; }
 }
 async function ensureAudioFile(track, collection) {
   if (!track || path.basename(track.file || '') !== track.file) throw new Error('Invalid audio file name in catalog.');
   const directory = collection === 'pending' ? PENDING_DIR : MUSIC_DIR;
   const filePath = path.join(directory, track.file);
-  if (fs.existsSync(filePath) || !r2) return filePath;
+  if (fs.existsSync(filePath) || !objectStore) return filePath;
   const key = `${collection === 'pending' ? 'pending' : 'music'}/${track.file}`;
-  const response = await r2.send(new GetObjectCommand({ Bucket:R2_BUCKET, Key:key }));
+  const response = await objectStore.send(new GetObjectCommand({ Bucket:STORAGE_BUCKET, Key:key }));
   await pipeline(response.Body, fs.createWriteStream(filePath, { flags:'wx' }));
   return filePath;
 }
 async function initializePersistence() {
-  if (r2) {
+  if (objectStore) {
     const [savedTracks, savedPending, savedLocks] = await Promise.all([
       readStoredJson('catalog.json', CATALOG, []), readStoredJson('pending.json', PENDING_CATALOG, []), readStoredJson('admin-locks.json', AUTH_LOCKS, {})
     ]);
@@ -124,7 +125,7 @@ async function initializePersistence() {
         if (fs.existsSync(localFile) && !await audioObjectExists(`${collection}/${track.file}`)) await storeAudio(`${collection}/${track.file}`, localFile);
       }
     }
-    if (migrated || r2) { await saveCatalog(); await savePending(); await saveAuthAttempts(); }
+    if (migrated || objectStore) { await saveCatalog(); await savePending(); await saveAuthAttempts(); }
   } else {
     tracks = loadCatalog(); pending = loadPending();
     for (const [ip, value] of loadAuthAttempts()) authAttempts.set(ip, value);
@@ -282,7 +283,7 @@ async function radioLoop() {
       proc.on('error', err => { if (!skipRequested && !pauseRequested) { unplayableTracks.add(chosen.id); console.warn(`Cannot play ${chosen.title}: ${err.message}`); } done(); });
       proc.on('close', code => { if (!skipRequested && !pauseRequested && (code !== 0 || !producedAudio)) { unplayableTracks.add(chosen.id); console.warn(`Could not decode ${chosen.title}; skipping it.`); } done(); });
     });
-    if (r2) { try { fs.unlinkSync(sourceFile); } catch {} }
+    if (objectStore) { try { fs.unlinkSync(sourceFile); } catch {} }
     if (pauseRequested && stationStopped && tracks.some(t => t.id === chosen.id)) continue;
     current = null; pausedSeconds = 0; pauseRequested = false;
   }
@@ -346,7 +347,7 @@ const server = http.createServer(async (req, res) => {
         await storeAudio(`pending/${file}`, target);
         pending.push(t); await savePending();
         finished = true;
-        if (r2) { try { fs.unlinkSync(target); } catch {} }
+        if (objectStore) { try { fs.unlinkSync(target); } catch {} }
       } catch (error) { pending = pending.filter(item => item.id !== id); await deleteAudio(`pending/${file}`).catch(() => {}); return failUpload(500, 'Could not store the request. Please try again.'); }
       res.writeHead(201, { 'content-type':'application/json', 'cache-control':'no-store' }); res.end(JSON.stringify({ ...publicTrack(t), status:'pending' }));
     });
@@ -379,7 +380,7 @@ const server = http.createServer(async (req, res) => {
     const items = collection === 'pending' ? pending : tracks; const track = items.find(item => item.id === id); if (!track) { res.writeHead(404); return res.end('Track not found.'); }
     let file; let size; try { file = await ensureAudioFile(track, collection); size = fs.statSync(file).size; } catch { res.writeHead(404); return res.end('Preview file not found.'); }
     const baseHeaders = { 'content-type':audioMimeType(track.file), 'cache-control':'private, no-store', 'accept-ranges':'bytes', 'x-content-type-options':'nosniff', 'content-disposition':'inline; filename="song-preview"' };
-    if (r2) res.on('close', () => { try { fs.unlinkSync(file); } catch {} });
+    if (objectStore) res.on('close', () => { try { fs.unlinkSync(file); } catch {} });
     const range = req.headers.range;
     if (range) {
       const match = /^bytes=(\d*)-(\d*)$/.exec(range);
@@ -395,14 +396,14 @@ const server = http.createServer(async (req, res) => {
     const t = pending.find(item => item.id === approveMatch[1]); if (!t) { res.writeHead(404); return res.end('Pending request not found.'); }
     const from = path.join(PENDING_DIR, t.file); const to = path.join(MUSIC_DIR, t.file);
     try {
-      if (r2) await storeAudio(`music/${t.file}`, await ensureAudioFile(t, 'pending'));
+      if (objectStore) await storeAudio(`music/${t.file}`, await ensureAudioFile(t, 'pending'));
       else fs.renameSync(from, to);
       const previousPending = pending; const previousTracks = tracks;
       pending = pending.filter(item => item.id !== t.id); tracks = [...tracks, t];
       try { await savePending(); await saveCatalog(); }
-      catch (error) { pending = previousPending; tracks = previousTracks; if (r2) await deleteAudio(`music/${t.file}`).catch(() => {}); else { try { fs.renameSync(to, from); } catch {} } throw error; }
-      if (r2) await deleteAudio(`pending/${t.file}`).catch(error => console.warn(`Could not remove the old pending object: ${error.message}`));
-      if (r2) { try { fs.unlinkSync(from); } catch {} }
+      catch (error) { pending = previousPending; tracks = previousTracks; if (objectStore) await deleteAudio(`music/${t.file}`).catch(() => {}); else { try { fs.renameSync(to, from); } catch {} } throw error; }
+      if (objectStore) await deleteAudio(`pending/${t.file}`).catch(error => console.warn(`Could not remove the old pending object: ${error.message}`));
+      if (objectStore) { try { fs.unlinkSync(from); } catch {} }
       enqueue(t.id, queue.length); wakeStation(); return sendState(res, req);
     }
     catch { res.writeHead(500); return res.end('Could not move the request into the station library.'); }
@@ -461,7 +462,7 @@ async function startServer() {
   await initializePersistence();
   refillQueue();
   radioLoop().catch(error => console.error('Radio playback loop stopped:', error));
-  server.listen(PORT, '0.0.0.0', () => console.log(`Afterhours radio listening on ${PORT}${r2 ? ' with R2 storage' : ''}`));
+  server.listen(PORT, '0.0.0.0', () => console.log(`Afterhours radio listening on ${PORT}${objectStore ? ' with object storage' : ''}`));
 }
 startServer().catch(error => { console.error(`Could not initialize station storage: ${error.message}`); process.exit(1); });
 if (!ADMIN_PASSWORD) console.warn('RADIO_ADMIN_PASSWORD is unset: station controls are open to anyone who can reach this server.');

@@ -1,38 +1,38 @@
-# Free Render setup
+# Free Render setup with Backblaze B2
 
-This branch configures the app for Render Free and Cloudflare R2. Render's local filesystem is temporary, so the app stores uploaded audio and its catalogs in a private R2 bucket.
+Render Free uses an ephemeral filesystem, so this branch stores the song files, catalogs, and admin lockout records in a private Backblaze B2 bucket through its S3-compatible API.
 
-Render Free can sleep when idle and can restart. R2 keeps songs, but does not keep the radio process running 24/7. R2's free allowance currently includes 10 GB-month of storage and free internet egress; usage above the allowance may cost money. See [Render Free limits](https://render.com/docs/free) and [R2 pricing](https://developers.cloudflare.com/r2/pricing/).
+Render Free may sleep after idle time or restart. B2 keeps uploaded files, but the radio process is not guaranteed to stay online 24/7. Backblaze currently includes 10 GB of storage free; downloads are free up to 3x the average monthly stored data. Review [Backblaze pricing](https://www.backblaze.com/cloud-storage/pricing) and [Render Free limits](https://render.com/docs/free).
 
-## 1. Create a private R2 bucket
+## 1. Create the B2 bucket and a restricted key
 
-1. In Cloudflare, open **R2 Object Storage** and create a bucket, for example `afterhours-songs`.
-2. Leave public access disabled. The radio server accesses files using its credentials; listeners receive audio through the radio stream.
-3. In R2 API Tokens, create a token with **Object Read & Write** permission limited to this bucket.
-4. Save the **Account ID**, **Access Key ID**, and **Secret Access Key**. The secret is shown once. Do not put these values in GitHub or website code.
+1. Create a bucket in Backblaze B2. Keep it **Private**, leave encryption enabled, and keep **Object Lock disabled** so the app can delete songs.
+2. Open **B2 Cloud Storage → Application Keys → Add a New Application Key**.
+3. Create a standard key restricted to this bucket, with **Read and Write** access. Do not use the Master Application Key.
+4. Save the key ID and application key securely. The application key is shown only once.
+5. From the bucket details, copy the S3 endpoint and region. For EU Central, the endpoint is typically `s3.eu-central-003.backblazeb2.com` and the region is `eu-central-003`; use the exact values shown for your bucket.
 
 ## 2. Deploy the Blueprint
 
-1. Push the `render` branch to GitHub.
-2. In Render, choose **New → Blueprint** and connect `Yuvraj-777/afterhours-radio`.
-3. Select the `render` branch so Render reads its `render.yaml`.
-4. Enter these secrets when prompted:
-   - `RADIO_ADMIN_PASSWORD` — choose a long, unique password.
-   - `R2_BUCKET` — the bucket name, such as `afterhours-songs`.
-   - `R2_ACCOUNT_ID` — the Cloudflare Account ID.
-   - `R2_ACCESS_KEY_ID` — the R2 token's access key.
-   - `R2_SECRET_ACCESS_KEY` — the R2 token's secret key.
-5. Apply the Blueprint and wait for the Docker build and `/health` check to finish.
-6. Open the service's `onrender.com` URL, upload requests, then sign in as admin to preview and approve them.
+1. In Render, choose **New → Blueprint** and connect `Yuvraj-777/afterhours-radio`.
+2. Select the `render` branch so Render reads its `render.yaml`.
+3. Enter these values when prompted:
+   - `RADIO_ADMIN_PASSWORD` — a long, unique admin password.
+   - `STORAGE_BUCKET` — the B2 bucket name.
+   - `STORAGE_ENDPOINT` — the S3 endpoint hostname or full HTTPS URL.
+   - `STORAGE_REGION` — the region code from the endpoint, such as `eu-central-003`.
+   - `STORAGE_ACCESS_KEY_ID` — the restricted key ID.
+   - `STORAGE_SECRET_ACCESS_KEY` — the restricted application key.
+4. Apply the Blueprint and wait for the Docker build and `/health` check to finish.
+5. Open the `onrender.com` URL, upload a song request, then sign in as admin to preview and approve it.
 
-The Blueprint selects Render's Free compute plan. It does not create a Render disk. `DATA_DIR` is temporary cache space; R2 stores the persistent catalog, pending files, approved songs, and admin lockouts.
+Keep the credentials out of GitHub, chat, and website code. If a key has been exposed, delete it in Backblaze and create a replacement.
 
-## What to expect
+## What persists
 
-- Uploads, approvals, deletions, and lockout records are saved to R2.
-- Audio files are fetched from R2 to temporary local storage when the station plays or previews them.
-- The queue, current song, playback position, listener connections, and community votes reset when Render restarts or sleeps.
-- A sleeping service takes time to wake on the next visit. Free hosting cannot guarantee a continuously available radio stream.
-- Keep R2 under its free storage and request allowances. Monitor usage in Cloudflare.
+- B2 stores approved songs, pending uploads, catalogs, and admin lockout records.
+- Audio is fetched from B2 to temporary local storage when played or previewed.
+- Queue, current song, playback position, listeners, and community votes reset if Render restarts or sleeps.
+- The station may take time to wake. Render Free cannot guarantee a continuously available stream.
 
-The app listens on Render's `PORT` and binds to `0.0.0.0`. It uses `CF-Connecting-IP` for listener and lockout keys behind Render's proxy. The endpoints are `/health`, `/stream.mp3`, and `/listen.m3u`.
+The server listens on Render's `PORT`, binds to `0.0.0.0`, and uses `CF-Connecting-IP` for listener and lockout keys behind Render's proxy. The endpoints are `/health`, `/stream.mp3`, and `/listen.m3u`.
