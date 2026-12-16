@@ -24,8 +24,11 @@ const PENDING_DIR = path.join(DATA_DIR, 'pending');
 const CATALOG = path.join(DATA_DIR, 'catalog.json');
 const PENDING_CATALOG = path.join(DATA_DIR, 'pending.json');
 const AUTH_LOCKS = path.join(DATA_DIR, 'admin-locks.json');
+const COMMUNITY_LIMITS = path.join(DATA_DIR, 'community-limits.json');
 const MAX_REQUEST_UPLOAD = Number(process.env.MAX_REQUEST_UPLOAD_BYTES || 250 * 1024 * 1024);
-const MAX_REQUESTS_PER_HOUR = Number(process.env.MAX_REQUESTS_PER_HOUR || 20);
+const MAX_COMMUNITY_UPLOADS_PER_IP_PER_DAY = 5;
+const MAX_COMMUNITY_NEXT_PER_IP_PER_DAY = 10;
+const MAX_COMMUNITY_ACTIONS_PER_DAY = 140;
 const MIN_COMMUNITY_LISTENERS = 1;
 const COMMUNITY_VOTE_TTL_MS = 5 * 60 * 1000;
 const ADMIN_PASSWORD = process.env.RADIO_ADMIN_PASSWORD || '';
@@ -79,9 +82,10 @@ let playbackRetryDelay = 30_000;
 const unplayableTracks = new Set();
 const playedCycle = new Set();
 const authAttempts = new Map();
-const uploadAttempts = new Map();
 const uploadSessions = new Map();
 let approvalChain = Promise.resolve();
+let communityLimits = { date:'', total:0, byIp:{} };
+let communityLimitsChain = Promise.resolve();
 const previewTokens = new Map();
 const communityProposals = [];
 
@@ -105,6 +109,7 @@ function savePending() {
   return save;
 }
 async function saveAuthAttempts() { await writeStoredJson('admin-locks.json', AUTH_LOCKS, Object.fromEntries(authAttempts)); }
+async function saveCommunityLimits(value) { await writeStoredJson('community-limits.json', COMMUNITY_LIMITS, value); }
 async function storeAudio(key, filePath) {
   if (objectStore) await objectStore.send(new PutObjectCommand({ Bucket:STORAGE_BUCKET, Key:key, Body:fs.createReadStream(filePath), ContentLength:fs.statSync(filePath).size, ContentType:audioMimeType(filePath) }));
 }
@@ -126,9 +131,10 @@ async function ensureAudioFile(track, collection) {
 }
 async function initializePersistence() {
   if (objectStore) {
-    const [savedTracks, savedPending, savedLocks] = await Promise.all([
-      readStoredJson('catalog.json', CATALOG, []), readStoredJson('pending.json', PENDING_CATALOG, []), readStoredJson('admin-locks.json', AUTH_LOCKS, {})
+    const [savedTracks, savedPending, savedLocks, savedLimits] = await Promise.all([
+      readStoredJson('catalog.json', CATALOG, []), readStoredJson('pending.json', PENDING_CATALOG, []), readStoredJson('admin-locks.json', AUTH_LOCKS, {}), readStoredJson('community-limits.json', COMMUNITY_LIMITS, { date:'', total:0, byIp:{} })
     ]);
+    communityLimits = savedLimits && typeof savedLimits === 'object' && typeof savedLimits.date === 'string' && savedLimits.byIp && typeof savedLimits.byIp === 'object' ? savedLimits : { date:'', total:0, byIp:{} };
     tracks = Array.isArray(savedTracks) ? savedTracks.filter(t => t && /^[\w-]+$/.test(t.id) && t.file && path.basename(t.file) === t.file) : [];
     pending = Array.isArray(savedPending) ? savedPending.filter(t => t && /^[\w-]+$/.test(t.id) && t.file && path.basename(t.file) === t.file) : [];
     for (const [ip, value] of Object.entries(savedLocks || {})) if (ip && value && (Number(value.windowEnd) > Date.now() || Number(value.lockedUntil) > Date.now())) authAttempts.set(ip, value);
@@ -146,6 +152,7 @@ async function initializePersistence() {
   } else {
     tracks = loadCatalog(); pending = loadPending();
     for (const [ip, value] of loadAuthAttempts()) authAttempts.set(ip, value);
+    try { const savedLimits = JSON.parse(fs.readFileSync(COMMUNITY_LIMITS, 'utf8')); communityLimits = savedLimits && typeof savedLimits === 'object' && typeof savedLimits.date === 'string' && savedLimits.byIp && typeof savedLimits.byIp === 'object' ? savedLimits : { date:'', total:0, byIp:{} }; } catch { communityLimits = { date:'', total:0, byIp:{} }; }
   }
 }
 function publicTrack(t) { return { id: t.id, title: t.title, addedAt: t.addedAt, ...(t.uploaderName ? { uploaderName: t.uploaderName } : {}) }; }
@@ -234,7 +241,7 @@ function settleCommunityProposal(proposal) {
   } else if (votes.filter(value => !value).length >= threshold) proposal.status = 'rejected';
 }
 function reshuffleQueue() { queue = []; forcedNextId = null; manualQueue.clear(); playedCycle.clear(); lastPlayedId = current?.id || lastPlayedId; refillQueue(); }
-function createCommunityProposal(type, trackId, req) {
+async function createCommunityProposal(type, trackId, req) {
   expireCommunityProposals(); activateWaitingProposals();
   const electorate = [...activeListenerKeys()];
   const caller = clientKey(req);
@@ -245,6 +252,10 @@ function createCommunityProposal(type, trackId, req) {
   const duplicate = communityProposals.find(p => ['open','waiting'].includes(p.status) && p.type === type && p.trackId === trackId);
   if (duplicate) return { status:409, message:'A community vote for this request is already open.' };
   if (communityProposals.filter(p => ['open','waiting'].includes(p.status)).length >= 20) return { status:429, message:'The community queue is full right now. Try again after a request closes.' };
+  if (type === 'next') {
+    const quota = await consumeCommunityQuota(req, 'next');
+    if (!quota.allowed) return { status:quota.status, message:quota.message, retryAfter:quota.retryAfter };
+  }
   const proposal = { id:randomUUID(), type, trackId:trackId || null, requester:caller, electorate:[], votes:{}, status:'waiting', createdAt:Date.now(), expiresAt:Date.now() + COMMUNITY_VOTE_TTL_MS };
   communityProposals.push(proposal); activateWaitingProposals(); expireCommunityProposals(); return { proposal };
 }
@@ -263,12 +274,32 @@ function rejectAdmin(res, status, message, retrySeconds = 0) {
   if (retrySeconds) res.setHeader('retry-after', String(retrySeconds));
   res.writeHead(status, { 'content-type':'text/plain; charset=utf-8', 'cache-control':'no-store' }); res.end(message);
 }
-function admitUpload(req, res) {
-  const adminUpload = Boolean(ADMIN_PASSWORD && req.headers.authorization);
-  if (adminUpload) return true;
-  const address = clientAddress(req); const now = Date.now(); const recent = (uploadAttempts.get(address) || []).filter(ts => now - ts < 60 * 60 * 1000);
-  if (recent.length >= MAX_REQUESTS_PER_HOUR) { rejectAdmin(res, 429, 'Upload request limit reached. Try again in an hour, or log in as admin for a large batch.', 3600); return false; }
-  recent.push(now); uploadAttempts.set(address, recent); return true;
+function serializeCommunityLimit(task) {
+  const result = communityLimitsChain.then(task, task);
+  communityLimitsChain = result.catch(() => {});
+  return result;
+}
+function secondsUntilUtcDayEnds(now = Date.now()) {
+  const date = new Date(now);
+  return Math.max(1, Math.ceil((Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate() + 1) - now) / 1000));
+}
+function consumeCommunityQuota(req, action) {
+  return serializeCommunityLimit(async () => {
+    if (action === 'upload' && ADMIN_PASSWORD && req.headers.authorization) return { allowed:true };
+    const now = Date.now(); const date = new Date(now).toISOString().slice(0, 10); const ipKey = clientKey(req);
+    const current = communityLimits.date === date ? communityLimits : { date, total:0, byIp:{} };
+    const usage = current.byIp[ipKey] || { uploads:0, nextRequests:0 };
+    const retryAfter = secondsUntilUtcDayEnds(now);
+    if (current.total >= MAX_COMMUNITY_ACTIONS_PER_DAY) return { allowed:false, status:429, retryAfter, message:`The community has reached today’s limit of ${MAX_COMMUNITY_ACTIONS_PER_DAY} song uploads and play-next requests. Try again after the UTC day resets.` };
+    if (action === 'upload' && usage.uploads >= MAX_COMMUNITY_UPLOADS_PER_IP_PER_DAY) return { allowed:false, status:429, retryAfter, message:`Upload limit reached: each network can submit up to ${MAX_COMMUNITY_UPLOADS_PER_IP_PER_DAY} songs per day.` };
+    if (action === 'next' && usage.nextRequests >= MAX_COMMUNITY_NEXT_PER_IP_PER_DAY) return { allowed:false, status:429, retryAfter, message:`Song request limit reached: each network can request play-next up to ${MAX_COMMUNITY_NEXT_PER_IP_PER_DAY} times per day.` };
+    const updated = { ...current, byIp:{ ...current.byIp }, total:current.total + 1 };
+    updated.byIp[ipKey] = { ...usage, [action === 'upload' ? 'uploads' : 'nextRequests']:usage[action === 'upload' ? 'uploads' : 'nextRequests'] + 1 };
+    try { await saveCommunityLimits(updated); }
+    catch (error) { console.warn(`Could not save community daily limits: ${error.message}`); return { allowed:false, status:503, retryAfter:60, message:'Could not verify the community daily limit right now. Please try again shortly.' }; }
+    communityLimits = updated;
+    return { allowed:true };
+  });
 }
 function readJsonBody(req, limit = 12000) {
   return new Promise((resolve, reject) => {
@@ -456,12 +487,15 @@ const server = http.createServer(async (req, res) => {
       catch (error) { console.warn(`Could not validate upload fallback: ${error.message}`); }
       if (!reservation || reservation.expiresAt <= Date.now()) { uploadSessions.delete(reservationId); res.writeHead(403); return res.end('Upload fallback expired. Please select the song again.'); }
     }
-    if (!reservation && !admitUpload(req, res)) return;
     const uploaderName = reservation?.uploaderName || String(req.headers['x-uploader-name'] || '').trim();
     if (!/^[A-Za-z0-9]{3,8}$/.test(uploaderName)) { req.resume(); res.writeHead(400, { 'content-type':'text/plain; charset=utf-8' }); return res.end('Uploader name must be 3 to 8 letters or numbers.'); }
     let supplied = 'track.mp3'; try { supplied = decodeURIComponent(req.headers['x-filename'] || supplied); } catch {}
     const ext = path.extname(supplied).toLowerCase();
     if (!OK_EXT.has(ext)) { res.writeHead(415); return res.end('Use an audio file such as MP3, M4A, WAV, FLAC, OGG or AAC.'); }
+    if (!reservation) {
+      const quota = await consumeCommunityQuota(req, 'upload');
+      if (!quota.allowed) { req.resume(); if (quota.retryAfter) res.setHeader('retry-after', String(quota.retryAfter)); res.writeHead(quota.status, { 'content-type':'text/plain; charset=utf-8' }); return res.end(quota.message); }
+    }
     const id = reservation?.id || randomUUID(); const file = reservation?.file || `${id}${ext}`; const target = path.join(PENDING_DIR, file); let size = 0; let failed = false; let finished = false;
     const out = fs.createWriteStream(target, { flags: 'wx' });
     const failUpload = (status, message) => { if (finished) return; finished = true; try { fs.unlinkSync(target); } catch {} if (!res.destroyed) { res.writeHead(status); res.end(message); } };
@@ -487,7 +521,6 @@ const server = http.createServer(async (req, res) => {
   }
   if (req.method === 'POST' && url.pathname === '/api/upload/sign') {
     if (!objectStore) { res.writeHead(501); return res.end('Direct cloud upload is not configured.'); }
-    if (!admitUpload(req, res)) return;
     try {
       const body = await readJsonBody(req);
       const uploaderName = String(body.uploaderName || '').trim();
@@ -497,6 +530,8 @@ const server = http.createServer(async (req, res) => {
       if (!/^[A-Za-z0-9]{3,8}$/.test(uploaderName)) { res.writeHead(400); return res.end('Uploader name must be 3 to 8 letters or numbers.'); }
       if (!OK_EXT.has(ext)) { res.writeHead(415); return res.end('Use an audio file such as MP3, M4A, WAV, FLAC, OGG or AAC.'); }
       if (!Number.isSafeInteger(size) || size < 1 || size > MAX_REQUEST_UPLOAD) { res.writeHead(413); return res.end(`Each song must be between 1 byte and ${Math.floor(MAX_REQUEST_UPLOAD / (1024 * 1024))} MB.`); }
+      const quota = await consumeCommunityQuota(req, 'upload');
+      if (!quota.allowed) { if (quota.retryAfter) res.setHeader('retry-after', String(quota.retryAfter)); res.writeHead(quota.status, { 'content-type':'text/plain; charset=utf-8' }); return res.end(quota.message); }
       const id = randomUUID(); const file = `${id}${ext}`; const contentType = audioMimeType(file);
       const session = { id, file, title:safeTitle(supplied), uploaderName, size, contentType, expiresAt:Date.now() + 60 * 60 * 1000 };
       const url = await getSignedUrl(objectStore, new PutObjectCommand({ Bucket:STORAGE_BUCKET, Key:`pending/${file}`, ContentType:contentType }), { expiresIn:3600 });
@@ -533,10 +568,10 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && url.pathname === '/api/admin/session') return sendState(res, req);
   if (req.method === 'POST' && url.pathname === '/api/community/next') {
     let body = ''; req.setEncoding('utf8'); req.on('data', chunk => { body += chunk; if (body.length > 10000) req.destroy(); });
-    req.on('end', () => { try { const { id } = JSON.parse(body); const result = createCommunityProposal('next', id, req); if (result.status) { res.writeHead(result.status, { 'content-type':'text/plain; charset=utf-8' }); return res.end(result.message); } return sendState(res, req); } catch { res.writeHead(400); return res.end('Choose a song from the station library.'); } }); return;
+    req.on('end', async () => { try { const { id } = JSON.parse(body); const result = await createCommunityProposal('next', id, req); if (result.status) { if (result.retryAfter) res.setHeader('retry-after', String(result.retryAfter)); res.writeHead(result.status, { 'content-type':'text/plain; charset=utf-8' }); return res.end(result.message); } return sendState(res, req); } catch { res.writeHead(400); return res.end('Choose a song from the station library.'); } }); return;
   }
   if (req.method === 'POST' && url.pathname === '/api/community/reshuffle') {
-    const result = createCommunityProposal('reshuffle', null, req); if (result.status) { res.writeHead(result.status, { 'content-type':'text/plain; charset=utf-8' }); return res.end(result.message); } return sendState(res, req);
+    const result = await createCommunityProposal('reshuffle', null, req); if (result.status) { res.writeHead(result.status, { 'content-type':'text/plain; charset=utf-8' }); return res.end(result.message); } return sendState(res, req);
   }
   const communityVoteMatch = url.pathname.match(/^\/api\/community\/votes\/([\w-]+)$/);
   if (req.method === 'POST' && communityVoteMatch) {

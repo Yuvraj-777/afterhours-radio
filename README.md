@@ -87,7 +87,8 @@ For home-network access, set `RADIO_BIND_ADDRESS=0.0.0.0` in `.env` and restart 
 
 ## Limits and security
 
-- Public uploads are limited to 250 MiB per file and 20 upload requests per source address per hour by default.
+- Public uploads are limited to 250 MiB per file, 5 uploads per source IP per UTC day, and 140 combined community uploads and play-next requests per UTC day.
+- Each source IP can make up to 10 community play-next requests per UTC day. Admin uploads bypass the public upload quotas; votes and reshuffle requests do not count toward the 140-action cap.
 - Public pages show the library, queue, pending requests, and listener count.
 - Admin changes require the password. Uploads and community votes are public.
 - IP-based limits can be shared or bypassed by changing networks or using a VPN.
