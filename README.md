@@ -1,6 +1,6 @@
 # Afterhours Personal Radio
 
-A self-hosted internet radio station with a website player, shared shuffled playlist, community song requests, and an MP3 stream for compatible radio apps.
+A self-hosted internet radio station with a website player, shared shuffled playlist, community song requests, and a lossless FLAC stream for compatible radio apps.
 
 ## Features
 
@@ -45,7 +45,7 @@ Three incorrect passwords lock admin access from that network address for 365 da
 ## Listen
 
 - Website: `http://localhost:8080/`
-- Audio stream: `http://localhost:8080/stream.mp3`
+- Audio stream: `http://localhost:8080/stream.flac`
 - Radio-app playlist: `http://localhost:8080/listen.m3u`
 
 For a public site, use HTTPS and replace `localhost:8080` with your domain. The stream is internet radio; it does not transmit FM frequencies.
@@ -80,9 +80,9 @@ Songs survive container restarts and rebuilds as long as the volume remains. Bac
 - Keep the persistent disk mounted at `/data`.
 - Set a strong `RADIO_ADMIN_PASSWORD` in the host's secret settings.
 - Put an HTTPS reverse proxy in front of port 8080. Do not expose plain HTTP port 8080 directly to the internet.
-- Allow long-lived HTTP responses so the `/stream.mp3` connection stays open.
-- Audio bandwidth grows with listener count: each listener receives about 58 MB per hour at 128 kbps.
-- The private B2 bucket and server never expose original FLAC files through public download routes. The public station is a 128 kbps MP3 stream; admin previews are one-use, 30-second 96 kbps MP3 samples.
+- Allow long-lived HTTP responses so the `/stream.flac` connection stays open.
+- Lossless FLAC uses much more bandwidth than MP3, and usage grows with the number of listeners.
+- The private B2 bucket and server never expose original FLAC files through public download routes. The public station is a lossless FLAC stream; admin previews are one-use, 30-second 96 kbps MP3 samples.
 - Anyone who can listen to an internet radio stream can record the audio they hear. A public station cannot prevent copying of its broadcast, but it does not provide the original FLAC files.
 
 For home-network access, set `RADIO_BIND_ADDRESS=0.0.0.0` in `.env` and restart Compose. Do not use this setting to expose the app directly to the public internet.
