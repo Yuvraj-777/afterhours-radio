@@ -75,6 +75,7 @@ let childStartedAt = 0;
 let pendingSaveChain = Promise.resolve();
 let storageReady = false;
 let storageError = '';
+let playbackRetryDelay = 30_000;
 const unplayableTracks = new Set();
 const playedCycle = new Set();
 const authAttempts = new Map();
@@ -346,7 +347,7 @@ async function radioLoop() {
     }
     wakeStation();
     const chosen = current || nextTrack();
-    if (!chosen) {
+      if (!chosen) {
       current = null;
       await new Promise(resolve => { idleResolve = resolve; idleTimer = setTimeout(resolve, 2000); });
       idleTimer = null; idleResolve = null;
@@ -357,7 +358,25 @@ async function radioLoop() {
     playedCycle.add(chosen.id);
     let sourceFile;
     try { sourceFile = await ensureAudioFile(chosen, 'music'); }
-    catch (error) { unplayableTracks.add(chosen.id); console.warn(`Could not retrieve ${chosen.title}: ${error.message}`); current = null; continue; }
+    catch (error) {
+      current = null;
+      const status = error?.$metadata?.httpStatusCode;
+      const missingObject = status === 404 || ['NotFound','NoSuchKey'].includes(error?.name);
+      if (objectStore && !missingObject) {
+        if (!queue.includes(chosen.id) && tracks.some(track => track.id === chosen.id)) queue.unshift(chosen.id);
+        storageError = 'Audio storage is temporarily unavailable. The station will retry automatically.';
+        const retryIn = playbackRetryDelay;
+        console.warn(`Could not retrieve ${chosen.title}; retrying storage in ${Math.round(retryIn / 1000)}s: ${error.message}`);
+        await new Promise(resolve => setTimeout(resolve, retryIn));
+        playbackRetryDelay = Math.min(playbackRetryDelay * 2, 15 * 60_000);
+        continue;
+      }
+      unplayableTracks.add(chosen.id);
+      console.warn(`Could not retrieve ${chosen.title}: ${error.message}`);
+      continue;
+    }
+    storageError = '';
+    playbackRetryDelay = 30_000;
     skipRequested = false;
     pauseRequested = false;
     const seekSeconds = pausedSeconds; pausedSeconds = 0;
