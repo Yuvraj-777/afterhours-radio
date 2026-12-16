@@ -413,7 +413,7 @@ async function radioLoop() {
     const seekSeconds = pausedSeconds; pausedSeconds = 0;
     await new Promise(resolve => {
       const seekArgs = seekSeconds > 0 ? ['-ss', seekSeconds.toFixed(3)] : [];
-      const proc = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-re', ...seekArgs, '-i', sourceFile, '-vn', '-map_metadata', '-1', '-codec:a', 'libmp3lame', '-b:a', '192k', '-ar', '44100', '-write_xing', '0', '-id3v2_version', '0', '-write_id3v1', '0', '-f', 'mp3', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] });
+      const proc = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-re', ...seekArgs, '-i', sourceFile, '-vn', '-map_metadata', '-1', '-codec:a', 'libmp3lame', '-b:a', '128k', '-ar', '44100', '-write_xing', '0', '-id3v2_version', '0', '-write_id3v1', '0', '-f', 'mp3', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] });
       child = proc;
       childStartedAt = Date.now();
       let settled = false;
@@ -475,7 +475,7 @@ const server = http.createServer(async (req, res) => {
     authAttempts.delete(address); await saveAuthAttempts().catch(error => console.warn(`Could not persist admin lockouts: ${error.message}`));
   }
   if (req.method === 'GET' && url.pathname === '/stream.mp3') {
-    res.writeHead(200, { 'content-type':'audio/mpeg', 'cache-control':'no-store, no-cache, must-revalidate', 'icy-name':'Afterhours Personal Radio', 'icy-description':'A personal shuffled music station', 'icy-br': '192', 'access-control-allow-origin':'*', 'connection':'keep-alive' });
+    res.writeHead(200, { 'content-type':'audio/mpeg', 'cache-control':'no-store, no-cache, must-revalidate', 'icy-name':'Afterhours Personal Radio', 'icy-description':'A personal shuffled music station', 'icy-br': '128', 'access-control-allow-origin':'*', 'connection':'keep-alive' });
     res.radioClientKey = clientKey(req); res.flushHeaders(); listeners.add(res); wakeStation(); res.on('close', () => listeners.delete(res)); return;
   }
   if (req.method === 'POST' && url.pathname === '/api/upload') {
@@ -582,26 +582,24 @@ const server = http.createServer(async (req, res) => {
   if (req.method === 'POST' && previewIssueMatch) {
     const [, collection, id] = previewIssueMatch; const items = collection === 'pending' ? pending : tracks; const track = items.find(item => item.id === id); if (!track) { res.writeHead(404); return res.end(collection === 'pending' ? 'Pending request not found.' : 'Library track not found.'); }
     const now = Date.now(); for (const [token, record] of previewTokens) if (record.expiresAt <= now) previewTokens.delete(token);
-    const token = randomUUID(); previewTokens.set(token, { id:track.id, collection, expiresAt:now + 10 * 60 * 1000 });
+    const token = randomUUID(); previewTokens.set(token, { id:track.id, collection, expiresAt:now + 2 * 60 * 1000 });
     res.writeHead(200, { 'content-type':'application/json; charset=utf-8', 'cache-control':'no-store' }); return res.end(JSON.stringify({ url:`/api/${collection}/${track.id}/preview/${token}` }));
   }
   const previewPlayMatch = url.pathname.match(/^\/api\/(pending|tracks)\/([\w-]+)\/preview\/([\w-]+)$/);
   if (req.method === 'GET' && previewPlayMatch) {
     const [, collection, id, token] = previewPlayMatch; const grant = previewTokens.get(token);
     if (!grant || grant.id !== id || grant.collection !== collection || grant.expiresAt <= Date.now()) { previewTokens.delete(token); res.writeHead(403, { 'cache-control':'no-store' }); return res.end('Preview link expired. Sign in and request a new preview.'); }
+    previewTokens.delete(token);
     const items = collection === 'pending' ? pending : tracks; const track = items.find(item => item.id === id); if (!track) { res.writeHead(404); return res.end('Track not found.'); }
-    let file; let size; try { file = await ensureAudioFile(track, collection); size = fs.statSync(file).size; } catch { res.writeHead(404); return res.end('Preview file not found.'); }
-    const baseHeaders = { 'content-type':audioMimeType(track.file), 'cache-control':'private, no-store', 'accept-ranges':'bytes', 'x-content-type-options':'nosniff', 'content-disposition':'inline; filename="song-preview"' };
-    if (objectStore) res.on('close', () => { try { fs.unlinkSync(file); } catch {} });
-    const range = req.headers.range;
-    if (range) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-      if (!match || (!match[1] && !match[2])) { res.writeHead(416, { ...baseHeaders, 'content-range':`bytes */${size}` }); return res.end(); }
-      let start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2])); let end = match[2] && match[1] ? Number(match[2]) : size - 1;
-      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start || start >= size) { res.writeHead(416, { ...baseHeaders, 'content-range':`bytes */${size}` }); return res.end(); }
-      end = Math.min(end, size - 1); res.writeHead(206, { ...baseHeaders, 'content-length':end - start + 1, 'content-range':`bytes ${start}-${end}/${size}` }); return fs.createReadStream(file, { start, end }).pipe(res);
-    }
-    res.writeHead(200, { ...baseHeaders, 'content-length':size }); return fs.createReadStream(file).pipe(res);
+    let file; try { file = await ensureAudioFile(track, collection); } catch { res.writeHead(404); return res.end('Preview file not found.'); }
+    const headers = { 'content-type':'audio/mpeg', 'cache-control':'private, no-store', 'x-content-type-options':'nosniff', 'content-disposition':'inline; filename="song-preview.mp3"' };
+    const proc = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', file, '-t', '30', '-vn', '-map_metadata', '-1', '-codec:a', 'libmp3lame', '-b:a', '96k', '-ar', '44100', '-write_xing', '0', '-id3v2_version', '0', '-write_id3v1', '0', '-f', 'mp3', 'pipe:1'], { stdio:['ignore','pipe','ignore'] });
+    const cleanup = () => { if (objectStore) { try { fs.unlinkSync(file); } catch {} } };
+    res.on('close', () => { if (proc.exitCode === null) proc.kill('SIGTERM'); cleanup(); });
+    proc.on('error', () => { if (!res.headersSent) { res.writeHead(500); res.end('Could not create the preview.'); } else res.destroy(); cleanup(); });
+    proc.on('close', code => { if (code !== 0 && !res.destroyed) res.destroy(); cleanup(); });
+    res.writeHead(200, headers);
+    return proc.stdout.pipe(res);
   }
   if (req.method === 'POST' && url.pathname === '/api/pending/approve-all') {
     const ids = pending.map(track => track.id);

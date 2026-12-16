@@ -6,7 +6,7 @@ A self-hosted internet radio station with a website player, shared shuffled play
 
 - Listeners hear the same live song.
 - Uploads go to a public request list for admin review.
-- Admins can preview songs privately, approve or decline requests, edit the queue, skip, pause, and resume the station.
+- Admins can preview a private 30-second low-bitrate sample, approve or decline requests, edit the queue, skip, pause, and resume the station.
 - Listeners can request a song next or request a reshuffle through community voting.
 - Search the library and listen from a phone or computer.
 
@@ -81,7 +81,9 @@ Songs survive container restarts and rebuilds as long as the volume remains. Bac
 - Set a strong `RADIO_ADMIN_PASSWORD` in the host's secret settings.
 - Put an HTTPS reverse proxy in front of port 8080. Do not expose plain HTTP port 8080 directly to the internet.
 - Allow long-lived HTTP responses so the `/stream.mp3` connection stays open.
-- Audio bandwidth grows with listener count: each listener receives about 86 MB per hour.
+- Audio bandwidth grows with listener count: each listener receives about 58 MB per hour at 128 kbps.
+- The private B2 bucket and server never expose original FLAC files through public download routes. The public station is a 128 kbps MP3 stream; admin previews are one-use, 30-second 96 kbps MP3 samples.
+- Anyone who can listen to an internet radio stream can record the audio they hear. A public station cannot prevent copying of its broadcast, but it does not provide the original FLAC files.
 
 For home-network access, set `RADIO_BIND_ADDRESS=0.0.0.0` in `.env` and restart Compose. Do not use this setting to expose the app directly to the public internet.
 
